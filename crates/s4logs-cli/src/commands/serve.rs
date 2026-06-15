@@ -138,7 +138,11 @@ mod tests {
 
     /// Parse a full `s4logs serve ...` invocation into its [`ServeArgs`].
     fn serve_args(extra: &[&str]) -> ServeArgs {
-        let argv: Vec<&str> = ["s4logs", "serve"].iter().copied().chain(extra.iter().copied()).collect();
+        let argv: Vec<&str> = ["s4logs", "serve"]
+            .iter()
+            .copied()
+            .chain(extra.iter().copied())
+            .collect();
         match Cli::try_parse_from(argv).unwrap().cmd {
             Cmd::Serve(args) => args,
             other => panic!("expected serve, got {other:?}"),
@@ -156,7 +160,10 @@ mod tests {
         let args = serve_args(&["--tls-cert", "/c.pem", "--tls-key", "/k.pem"]);
         let tls = resolve_tls(&args).unwrap();
         match tls {
-            Some(TlsConfig::Pem { cert_path, key_path }) => {
+            Some(TlsConfig::Pem {
+                cert_path,
+                key_path,
+            }) => {
                 assert_eq!(cert_path.to_str(), Some("/c.pem"));
                 assert_eq!(key_path.to_str(), Some("/k.pem"));
             }

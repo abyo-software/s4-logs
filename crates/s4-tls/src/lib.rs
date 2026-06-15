@@ -68,7 +68,10 @@ pub struct PemPaths {
 impl PemPaths {
     /// Construct a new [`PemPaths`] from a certificate and key path.
     pub fn new(cert_path: impl Into<PathBuf>, key_path: impl Into<PathBuf>) -> Self {
-        Self { cert_path: cert_path.into(), key_path: key_path.into() }
+        Self {
+            cert_path: cert_path.into(),
+            key_path: key_path.into(),
+        }
     }
 }
 
@@ -107,9 +110,10 @@ impl TlsConfig {
     /// variant.
     pub fn as_pem_paths(&self) -> Option<PemPaths> {
         match self {
-            TlsConfig::Pem { cert_path, key_path } => {
-                Some(PemPaths::new(cert_path.clone(), key_path.clone()))
-            }
+            TlsConfig::Pem {
+                cert_path,
+                key_path,
+            } => Some(PemPaths::new(cert_path.clone(), key_path.clone())),
             TlsConfig::Acme { .. } => None,
         }
     }
@@ -249,12 +253,23 @@ where
     ensure_crypto_provider();
 
     match tls {
-        TlsConfig::Pem { cert_path, key_path } => {
+        TlsConfig::Pem {
+            cert_path,
+            key_path,
+        } => {
             let pem = PemPaths::new(cert_path.clone(), key_path.clone());
             serve_pem(router, addr, &pem, shutdown).await
         }
-        TlsConfig::Acme { domains, contacts, cache_dir, staging } => {
-            serve_acme(router, addr, domains, contacts, cache_dir, *staging, shutdown).await
+        TlsConfig::Acme {
+            domains,
+            contacts,
+            cache_dir,
+            staging,
+        } => {
+            serve_acme(
+                router, addr, domains, contacts, cache_dir, *staging, shutdown,
+            )
+            .await
         }
     }
 }
@@ -309,7 +324,11 @@ where
     let contacts: Vec<String> = contacts
         .iter()
         .map(|c| {
-            if c.contains(':') { c.clone() } else { format!("mailto:{c}") }
+            if c.contains(':') {
+                c.clone()
+            } else {
+                format!("mailto:{c}")
+            }
         })
         .collect();
 
@@ -389,7 +408,10 @@ mod tests {
         let config = rustls_server_config(&pem).expect("config should build");
 
         // ALPN must advertise h2 then http/1.1.
-        assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
 
         // The cert chain that was loaded must be non-empty: re-load it
         // directly to assert we parsed at least one certificate.
@@ -409,7 +431,10 @@ mod tests {
     #[test]
     fn missing_cert_file_is_io_error() {
         let dir = TempDir::new().unwrap();
-        let pem = PemPaths::new(dir.path().join("nope-cert.pem"), dir.path().join("nope-key.pem"));
+        let pem = PemPaths::new(
+            dir.path().join("nope-cert.pem"),
+            dir.path().join("nope-key.pem"),
+        );
 
         let err = rustls_server_config(&pem).expect_err("missing files should error");
         assert!(matches!(err, TlsError::Io(_)), "expected Io, got {err:?}");
@@ -427,7 +452,10 @@ mod tests {
         drop(f);
 
         let err = rustls_server_config(&pem).expect_err("no key should error");
-        assert!(matches!(err, TlsError::NoPrivateKey), "expected NoPrivateKey, got {err:?}");
+        assert!(
+            matches!(err, TlsError::NoPrivateKey),
+            "expected NoPrivateKey, got {err:?}"
+        );
     }
 
     #[test]
@@ -442,7 +470,10 @@ mod tests {
         drop(f);
 
         let err = rustls_server_config(&pem).expect_err("no cert should error");
-        assert!(matches!(err, TlsError::NoCertificates), "expected NoCertificates, got {err:?}");
+        assert!(
+            matches!(err, TlsError::NoCertificates),
+            "expected NoCertificates, got {err:?}"
+        );
     }
 
     #[test]
@@ -455,7 +486,10 @@ mod tests {
         let pem = PemPaths::new(cert_path, key_path);
 
         let err = rustls_server_config(&pem).expect_err("empty cert should error");
-        assert!(matches!(err, TlsError::NoCertificates), "expected NoCertificates, got {err:?}");
+        assert!(
+            matches!(err, TlsError::NoCertificates),
+            "expected NoCertificates, got {err:?}"
+        );
     }
 
     #[test]

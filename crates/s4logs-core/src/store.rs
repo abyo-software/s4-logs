@@ -219,9 +219,7 @@ impl ChunkSink for ObjectStore {
             etag,
             crc32c: chunk.crc32c,
             body_len: chunk.body.len() as u64,
-            storage_class: self
-                .storage_class()
-                .map(|sc| sc.as_str().to_owned()),
+            storage_class: self.storage_class().map(|sc| sc.as_str().to_owned()),
         })
     }
 }

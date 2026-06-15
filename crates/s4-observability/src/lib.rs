@@ -88,9 +88,7 @@ async fn ready(axum::extract::State(state): axum::extract::State<ObsState>) -> R
     }
 }
 
-async fn metrics_endpoint(
-    axum::extract::State(state): axum::extract::State<ObsState>,
-) -> Response {
+async fn metrics_endpoint(axum::extract::State(state): axum::extract::State<ObsState>) -> Response {
     let body = state
         .metrics
         .as_ref()
