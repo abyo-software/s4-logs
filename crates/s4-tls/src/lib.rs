@@ -34,13 +34,13 @@
 //! ```
 
 use std::future::Future;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use thiserror::Error;
 
@@ -141,15 +141,32 @@ pub enum TlsError {
     Acme(String),
 }
 
+/// Map a PEM structural/decode failure onto [`TlsError`]. File I/O is handled
+/// separately by the callers (`std::fs::read` → [`TlsError::Io`]); reaching
+/// here means the bytes were read but a section was malformed, so we surface it
+/// as an `InvalidData` I/O error — matching the previous `rustls_pemfile`
+/// behavior, which reported decode failures as `std::io::Error`. `NoItemsFound`
+/// is handled by the callers, which map "no cert"/"no key" onto the dedicated
+/// variants.
+fn pem_decode_error(err: rustls::pki_types::pem::Error) -> TlsError {
+    TlsError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        err.to_string(),
+    ))
+}
+
 /// Read the PEM certificate chain at `cert_path`.
 ///
 /// Returns [`TlsError::NoCertificates`] if the file parses but contains no
 /// certificate, and [`TlsError::Io`] if the file cannot be read or contains
 /// malformed PEM.
 fn load_certs(cert_path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
-    let file = std::fs::File::open(cert_path)?;
-    let mut reader = BufReader::new(file);
-    let certs = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+    let pem = std::fs::read(cert_path)?;
+    // `pem_slice_iter` yields only CERTIFICATE sections, skipping any other
+    // (e.g. a stray key), so a cert-free file collects to an empty vec.
+    let certs = CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(pem_decode_error)?;
     if certs.is_empty() {
         return Err(TlsError::NoCertificates);
     }
@@ -162,12 +179,13 @@ fn load_certs(cert_path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError
 /// Returns [`TlsError::NoPrivateKey`] if the file parses but contains no
 /// recognised private key.
 fn load_private_key(key_path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
-    let file = std::fs::File::open(key_path)?;
-    let mut reader = BufReader::new(file);
-    // `private_key` returns the first PKCS#8 / PKCS#1 / SEC1 key it finds.
-    match rustls_pemfile::private_key(&mut reader)? {
-        Some(key) => Ok(key),
-        None => Err(TlsError::NoPrivateKey),
+    let pem = std::fs::read(key_path)?;
+    // `from_pem_slice` returns the first PKCS#8 / PKCS#1 / SEC1 key it finds,
+    // or `NoItemsFound` when the file holds no key section at all.
+    match PrivateKeyDer::from_pem_slice(&pem) {
+        Ok(key) => Ok(key),
+        Err(rustls::pki_types::pem::Error::NoItemsFound) => Err(TlsError::NoPrivateKey),
+        Err(other) => Err(pem_decode_error(other)),
     }
 }
 

@@ -20,14 +20,12 @@ rustls = "0.23.40"
 # Keep rustls-acme default features (aws-lc-rs provider + tls12 + webpki-roots —
 # `webpki-roots` is what gates `AcmeConfig::new`), plus the axum acceptor.
 rustls-acme = { version = "0.15.3", features = ["axum"] }
-rustls-pemfile = "2.2.0"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls = "0.26.4"
 tracing.workspace = true
-# rustls / tokio-rustls / rustls-pemfile / axum-server / rustls-acme are added
-# by the implementing agent via `cargo add` so versions resolve consistently
-# with the aws-lc-rs rustls 0.23 provider the AWS SDK already pulls.
+# PEM parsing uses `rustls::pki_types::pem` (re-exported rustls-pki-types), so
+# we deliberately avoid the now-unmaintained rustls-pemfile (RUSTSEC-2025-0134).
 
 [dev-dependencies]
 rcgen = "0.14.8"

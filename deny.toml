@@ -31,7 +31,9 @@ ignore = [
 [licenses]
 # Apache-2.0 project; allow the permissive set the dependency tree actually
 # uses. BlueOak-1.0.0 (minicbor, via the AWS SDK) is a permissive,
-# OSI-equivalent model license.
+# OSI-equivalent model license. CDLA-Permissive-2.0 covers the Mozilla CA root
+# bundle data in webpki-roots (pulled by rustls-acme in s4-tls) — a permissive
+# data license with no copyleft obligations.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -42,6 +44,7 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "BlueOak-1.0.0",
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 
