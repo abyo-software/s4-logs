@@ -1,0 +1,35 @@
+[package]
+name = "s4-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "TLS termination for S4 daemons: rustls ServerConfig from PEM, optional ACME, axum TLS serve."
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+axum-server = { version = "0.8.0", features = ["tls-rustls"] }
+futures.workspace = true
+rustls = "0.23.40"
+# Keep rustls-acme default features (aws-lc-rs provider + tls12 + webpki-roots —
+# `webpki-roots` is what gates `AcmeConfig::new`), plus the axum acceptor.
+rustls-acme = { version = "0.15.3", features = ["axum"] }
+rustls-pemfile = "2.2.0"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls = "0.26.4"
+tracing.workspace = true
+# rustls / tokio-rustls / rustls-pemfile / axum-server / rustls-acme are added
+# by the implementing agent via `cargo add` so versions resolve consistently
+# with the aws-lc-rs rustls 0.23 provider the AWS SDK already pulls.
+
+[dev-dependencies]
+rcgen = "0.14.8"
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

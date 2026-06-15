@@ -43,10 +43,10 @@ pub mod wal;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use s4_observability::shutdown_signal;
 use s4logs_core::chunk::ChunkConfig;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -56,6 +56,9 @@ pub use crate::buffer::{BufferConfig, BufferError, BufferManager};
 pub use crate::forward::{CwForward, NoopCwForward, SdkCwForward};
 pub use crate::routing::{RouteAction, RoutingConfig, RoutingError};
 pub use crate::sink::{GatewaySink, ProbedStore};
+/// TLS configuration surface (PEM or ACME) re-exported from `s4-tls` so
+/// embedders and the CLI configure TLS through the gateway crate.
+pub use s4_tls::{PemPaths, TlsConfig};
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -66,6 +69,8 @@ pub enum GatewayError {
     Flush(#[source] BufferError),
     #[error("wal replay failed on startup")]
     WalReplay(#[source] BufferError),
+    #[error("tls serving failed")]
+    Tls(#[source] s4_tls::TlsError),
 }
 
 /// Gateway configuration (CLI flags map 1:1 — DESIGN.md §8.3, §11.1–11.2).
@@ -139,7 +144,7 @@ impl Gateway {
             buffers.clone(),
             forward,
             cfg.auth,
-            install_metrics(),
+            s4_observability::install_recorder(),
         );
         Self {
             state,
@@ -159,8 +164,8 @@ impl Gateway {
         self.buffers.clone()
     }
 
-    /// Bind `addr` and serve until SIGTERM / ctrl_c, then stop accepting,
-    /// flush all buffers, and return.
+    /// Bind `addr` and serve plaintext HTTP until SIGTERM / ctrl_c, then stop
+    /// accepting, flush all buffers, and return.
     pub async fn serve(self, addr: SocketAddr) -> Result<(), GatewayError> {
         let listener = TcpListener::bind(addr).await?;
         tracing::info!(addr = %addr, "s4logs gateway listening");
@@ -180,6 +185,40 @@ impl Gateway {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let app = self.app();
+        // Shared lifecycle: WAL replay → start sweeper. The plaintext path
+        // serves via `axum::serve`; the TLS path (`serve_tls`) serves via
+        // `s4_tls::serve`. Both then run the identical stop-sweeper + flush
+        // teardown so the two paths cannot drift.
+        let sweeper = self.start_lifecycle().await?;
+        let served = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await;
+        self.finish_lifecycle(sweeper, served.map_err(GatewayError::Io))
+            .await
+    }
+
+    /// Bind `addr` and serve HTTPS (TLS termination via `s4-tls`) until
+    /// SIGTERM / ctrl_c, then stop accepting, flush all buffers, and return.
+    ///
+    /// Mirrors [`Gateway::serve_listener`]'s lifecycle exactly (WAL replay →
+    /// spawn sweeper → SERVE → stop sweeper → `flush_all`); only the serving
+    /// primitive differs (`s4_tls::serve` instead of `axum::serve`). The
+    /// shutdown trigger is the shared [`s4_observability::shutdown_signal`].
+    pub async fn serve_tls(self, addr: SocketAddr, tls: TlsConfig) -> Result<(), GatewayError> {
+        let app = self.app();
+        tracing::info!(addr = %addr, "s4logs gateway listening (TLS)");
+        let sweeper = self.start_lifecycle().await?;
+        let served = s4_tls::serve(app, addr, &tls, shutdown_signal())
+            .await
+            .map_err(GatewayError::Tls);
+        self.finish_lifecycle(sweeper, served).await
+    }
+
+    /// WAL replay (DESIGN.md §11.1) before any request is served, then spawn
+    /// the age-flush sweeper. Returned handle is stopped + awaited by
+    /// [`Gateway::finish_lifecycle`].
+    async fn start_lifecycle(&self) -> Result<SweeperHandle, GatewayError> {
         self.buffers
             .replay_wal()
             .await
@@ -191,16 +230,24 @@ impl Gateway {
         // polled between sweeps, so an in-flight flush always completes
         // before the task exits.
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-        let sweeper = tokio::spawn(sweep_loop(
+        let task = tokio::spawn(sweep_loop(
             self.buffers.clone(),
             sweep_period(self.flush_interval),
             stop_rx,
         ));
-        let served = axum::serve(listener, self.app())
-            .with_graceful_shutdown(shutdown)
-            .await;
-        let _ = stop_tx.send(());
-        if let Err(err) = sweeper.await {
+        Ok(SweeperHandle { stop_tx, task })
+    }
+
+    /// Stop the sweeper cooperatively and flush all buffers. `served` is the
+    /// serve loop's outcome; a flush error supersedes a clean serve, but a
+    /// serve error is surfaced even if the final flush succeeds.
+    async fn finish_lifecycle(
+        self,
+        sweeper: SweeperHandle,
+        served: Result<(), GatewayError>,
+    ) -> Result<(), GatewayError> {
+        let _ = sweeper.stop_tx.send(());
+        if let Err(err) = sweeper.task.await {
             // Panic inside the sweeper: events it was flushing are still in
             // the WAL (delete-after-flush), so proceed to flush_all rather
             // than bailing out.
@@ -211,6 +258,12 @@ impl Gateway {
         served?;
         flushed.map_err(GatewayError::Flush)
     }
+}
+
+/// Cooperative-stop handle for the age-flush sweeper task.
+struct SweeperHandle {
+    stop_tx: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 /// Age-flush sweep cadence: a quarter of the flush interval, clamped to
@@ -234,47 +287,3 @@ async fn sweep_loop(
     }
 }
 
-/// Resolves on SIGTERM (unix) or ctrl_c.
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %err, "ctrl_c handler failed; relying on SIGTERM");
-            std::future::pending::<()>().await;
-        }
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "SIGTERM handler failed; relying on ctrl_c");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
-    tracing::info!("shutdown signal received");
-}
-
-/// Install the process-global Prometheus recorder once. Returns `None` if a
-/// different recorder won the race (then `/metrics` renders empty and the
-/// host application owns metric export).
-fn install_metrics() -> Option<PrometheusHandle> {
-    static HANDLE: OnceLock<Option<PrometheusHandle>> = OnceLock::new();
-    HANDLE
-        .get_or_init(|| match PrometheusBuilder::new().install_recorder() {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                tracing::warn!(error = %err, "prometheus recorder not installed");
-                None
-            }
-        })
-        .clone()
-}

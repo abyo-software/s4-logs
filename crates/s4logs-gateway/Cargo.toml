@@ -14,6 +14,11 @@ workspace = true
 
 [dependencies]
 s4logs-core = { path = "../s4logs-core" }
+# Wave 2: /health + /ready + /metrics routes, Prometheus recorder install and
+# the shared SIGTERM/ctrl-c shutdown signal live in s4-observability.
+s4-observability.workspace = true
+# Wave 2: TLS termination (`serve_tls`) — PEM/ACME via rustls + axum-server.
+s4-tls.workspace = true
 aws-sdk-cloudwatchlogs.workspace = true
 # `ProbedStore` /ready probe: ListObjectsV2 max_keys=1 over the same client
 # `ObjectStore` already carries (no new transitive deps — core pulls it in).
@@ -29,7 +34,6 @@ hex = "0.4"
 hmac = "0.12"
 sha2 = "0.10"
 metrics.workspace = true
-metrics-exporter-prometheus.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

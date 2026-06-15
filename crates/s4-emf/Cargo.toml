@@ -1,0 +1,20 @@
+[package]
+name = "s4-emf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "CloudWatch Embedded Metric Format (EMF) parser and serializer, shared by S4 Logs and S4 Metrics."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]

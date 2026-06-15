@@ -1,17 +1,24 @@
 //! `ObjectStore` — the S3 implementation of [`crate::sink::ChunkSink`] plus
 //! generic read/list helpers used by grep/restore and drain manifests.
 //!
-//! Wave 1A implements every `todo!()` here. Contract (DESIGN.md §6):
-//! - `put_bytes` uses `ChecksumAlgorithm::Crc32C` so S3 verifies end-to-end.
-//! - `put_chunk` writes data, then `.s4index`, then `.s4lts`
-//!   (write-after-data), stamping sidecars via `sink::encode_sidecars`.
+//! Since v1.1.0 the generic, payload-agnostic primitives live in the
+//! [`s4_objstore`] crate; this `ObjectStore` is a thin log-aware wrapper that
+//! delegates `put_bytes` / `get_bytes` / `get_range` / `list_keys` / `exists`
+//! to the inner store and adds the chunk/sidecar surface. The public method
+//! set is unchanged so drain / gateway / cli compile against the same API.
+//!
+//! Contract (DESIGN.md §6), preserved across the wrapper boundary:
+//! - `put_bytes` uses `ChecksumAlgorithm::Crc32C` so S3 verifies end-to-end
+//!   and always writes S3 Standard (the inner `put_bytes` omits the
+//!   storage-class header).
+//! - `put_chunk` writes data (via the inner `put_data_bytes`, which applies
+//!   the configured storage class), then `.s4index`, then `.s4lts`
+//!   (write-after-data), stamping sidecars via `sink::encode_sidecars`. The
+//!   two sidecar PUTs go through the inner `put_bytes`, so they stay Standard.
 //! - `get_range` issues `Range: bytes=start-(end-1)`.
 //! - `list_keys` paginates `ListObjectsV2` to exhaustion.
 
-use aws_sdk_s3::operation::get_object::GetObjectError;
-use aws_sdk_s3::operation::head_object::HeadObjectError;
-use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{ChecksumAlgorithm, StorageClass};
+use aws_sdk_s3::types::StorageClass;
 use bytes::Bytes;
 use s4_codec::index::{FrameIndex, IndexError, decode_index};
 
@@ -37,136 +44,85 @@ pub enum StoreError {
     TsIndex(#[from] TsIndexError),
 }
 
-/// Boxes any SDK error into [`StoreError::Aws`]. `key` is the object key for
-/// single-object ops, or the listing prefix for `ListObjectsV2`.
-fn aws_err(
-    op: &'static str,
-    key: &str,
-    source: impl std::error::Error + Send + Sync + 'static,
-) -> StoreError {
-    StoreError::Aws {
-        op,
-        key: key.to_owned(),
-        source: Box::new(source),
+/// Maps the generic object-store error onto the log-specific `StoreError`
+/// field-for-field, so `?` on inner calls and the existing `StoreError::Aws {
+/// op: "PutObject", .. }` match arms both keep working.
+impl From<s4_objstore::ObjStoreError> for StoreError {
+    fn from(err: s4_objstore::ObjStoreError) -> Self {
+        match err {
+            s4_objstore::ObjStoreError::Aws { op, key, source } => {
+                StoreError::Aws { op, key, source }
+            }
+            s4_objstore::ObjStoreError::NotFound { key } => StoreError::NotFound { key },
+            // `ObjStoreError` is `#[non_exhaustive]`; any future generic
+            // variant boxes into `Aws` rather than panicking. Today only the
+            // two arms above are reachable.
+            other => StoreError::Aws {
+                op: "ObjStore",
+                key: String::new(),
+                source: Box::new(other),
+            },
+        }
     }
 }
 
+/// Log-aware S3 store. Holds a generic [`s4_objstore::ObjectStore`] and adds
+/// the chunk/sidecar surface (`load_indexes`, `list_chunks`, the
+/// [`ChunkSink`] impl). Generic reads/writes delegate to the inner store.
 #[derive(Debug, Clone)]
 pub struct ObjectStore {
-    client: aws_sdk_s3::Client,
-    bucket: String,
-    prefix: String,
-    /// Storage class for **data objects only** (`put_chunk`'s `.jsonl.zst`).
-    ///
-    /// Sidecars (`.s4index`/`.s4lts`) and everything written via
-    /// [`Self::put_bytes`] directly (drain manifests) always go to S3
-    /// Standard regardless of this setting: they are tiny (KiB-scale) and
-    /// hot (every grep/restore/report reads them), and Glacier Instant
-    /// Retrieval bills a 128 KiB minimum per object plus per-GB retrieval —
-    /// archiving them would cost more, not less. `None` (the default) omits
-    /// the `x-amz-storage-class` header entirely, i.e. the bucket default
-    /// (Standard) applies to data objects too.
-    storage_class: Option<StorageClass>,
+    inner: s4_objstore::ObjectStore,
 }
 
 impl ObjectStore {
     pub fn new(client: aws_sdk_s3::Client, bucket: impl Into<String>, prefix: &str) -> Self {
         Self {
-            client,
-            bucket: bucket.into(),
-            prefix: crate::layout::norm_prefix(prefix),
-            storage_class: None,
+            // The inner store normalizes the prefix identically (generic
+            // `norm_prefix`); the log layout keys are built from
+            // `inner.prefix()`.
+            inner: s4_objstore::ObjectStore::new(client, bucket, prefix),
         }
     }
 
-    /// Builder-style: set the storage class for data objects (see the field
-    /// doc for why sidecars and manifests are deliberately excluded).
-    /// `None` restores the default (no `x-amz-storage-class` header).
+    /// Builder-style: set the storage class for **data objects only**.
+    /// Sidecars and direct [`Self::put_bytes`] writes (manifests) always stay
+    /// S3 Standard. `None` restores the default (no `x-amz-storage-class`
+    /// header). See the s4-objstore field doc for the cost rationale.
     #[must_use]
-    pub fn with_storage_class(mut self, storage_class: Option<StorageClass>) -> Self {
-        self.storage_class = storage_class;
-        self
+    pub fn with_storage_class(self, storage_class: Option<StorageClass>) -> Self {
+        Self {
+            inner: self.inner.with_storage_class(storage_class),
+        }
     }
 
     /// The configured data-object storage class, if any.
     pub fn storage_class(&self) -> Option<&StorageClass> {
-        self.storage_class.as_ref()
+        self.inner.storage_class()
     }
 
     pub fn bucket(&self) -> &str {
-        &self.bucket
+        self.inner.bucket()
     }
 
     pub fn client(&self) -> &aws_sdk_s3::Client {
-        &self.client
+        self.inner.client()
+    }
+
+    /// The normalized key prefix this store writes under.
+    fn prefix(&self) -> &str {
+        self.inner.prefix()
     }
 
     /// PUT with CRC32C checksum; returns the backend ETag. Always S3
     /// Standard — manifests and sidecars must stay hot and small-object
-    /// friendly (see the `storage_class` field doc). Data objects go
-    /// through [`Self::put_data_bytes`].
+    /// friendly. Data objects go through the inner `put_data_bytes` (used by
+    /// [`ChunkSink::put_chunk`]).
     pub async fn put_bytes(&self, key: &str, body: Bytes) -> Result<Option<String>, StoreError> {
-        self.put_object_inner(key, body, None).await
-    }
-
-    /// PUT for **data objects**: like [`Self::put_bytes`] but applies the
-    /// configured storage class (if any).
-    async fn put_data_bytes(&self, key: &str, body: Bytes) -> Result<Option<String>, StoreError> {
-        self.put_object_inner(key, body, self.storage_class.clone())
-            .await
-    }
-
-    async fn put_object_inner(
-        &self,
-        key: &str,
-        body: Bytes,
-        storage_class: Option<StorageClass>,
-    ) -> Result<Option<String>, StoreError> {
-        let out = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            // DESIGN.md §6: the SDK computes CRC32C over the wire body and
-            // S3 verifies it server-side — end-to-end integrity per PUT.
-            .checksum_algorithm(ChecksumAlgorithm::Crc32C)
-            // None ⇒ the header is omitted (bucket default applies).
-            .set_storage_class(storage_class)
-            .body(ByteStream::from(body))
-            .send()
-            .await
-            .map_err(|e| aws_err("PutObject", key, e))?;
-        Ok(out.e_tag().map(str::to_owned))
+        Ok(self.inner.put_bytes(key, body).await?)
     }
 
     pub async fn get_bytes(&self, key: &str) -> Result<Bytes, StoreError> {
-        let resp = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if err
-                    .as_service_error()
-                    .is_some_and(GetObjectError::is_no_such_key)
-                {
-                    return Err(StoreError::NotFound {
-                        key: key.to_owned(),
-                    });
-                }
-                return Err(aws_err("GetObject", key, err));
-            }
-        };
-        let data = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| aws_err("GetObject(body)", key, e))?;
-        Ok(data.into_bytes())
+        Ok(self.inner.get_bytes(key).await?)
     }
 
     /// Fetch `[start, end_exclusive)` of the object body.
@@ -176,90 +132,16 @@ impl ObjectStore {
         start: u64,
         end_exclusive: u64,
     ) -> Result<Bytes, StoreError> {
-        // An empty range cannot be expressed as an HTTP `Range` header
-        // (`bytes=N-(N-1)` would be rejected); there is nothing to fetch.
-        if start >= end_exclusive {
-            return Ok(Bytes::new());
-        }
-        let resp = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .range(format!("bytes={start}-{}", end_exclusive - 1))
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if err
-                    .as_service_error()
-                    .is_some_and(GetObjectError::is_no_such_key)
-                {
-                    return Err(StoreError::NotFound {
-                        key: key.to_owned(),
-                    });
-                }
-                return Err(aws_err("GetObject(range)", key, err));
-            }
-        };
-        let data = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| aws_err("GetObject(range body)", key, e))?;
-        Ok(data.into_bytes())
+        Ok(self.inner.get_range(key, start, end_exclusive).await?)
     }
 
     /// All keys under `key_prefix` (paginated to exhaustion, lexicographic).
     pub async fn list_keys(&self, key_prefix: &str) -> Result<Vec<String>, StoreError> {
-        let mut keys = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let page = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(key_prefix)
-                .set_continuation_token(token.take())
-                .send()
-                .await
-                .map_err(|e| aws_err("ListObjectsV2", key_prefix, e))?;
-            keys.extend(
-                page.contents()
-                    .iter()
-                    .filter_map(|obj| obj.key().map(str::to_owned)),
-            );
-            // Loop on the token, not `is_truncated` — S3-compatible stores
-            // (MinIO, LocalStack) are inconsistent about the boolean, but a
-            // present token always means another page.
-            token = page.next_continuation_token().map(str::to_owned);
-            if token.is_none() {
-                break;
-            }
-        }
-        Ok(keys)
+        Ok(self.inner.list_keys(key_prefix).await?)
     }
 
     pub async fn exists(&self, key: &str) -> Result<bool, StoreError> {
-        match self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(err)
-                if err
-                    .as_service_error()
-                    .is_some_and(HeadObjectError::is_not_found) =>
-            {
-                Ok(false)
-            }
-            Err(err) => Err(aws_err("HeadObject", key, err)),
-        }
+        Ok(self.inner.exists(key).await?)
     }
 
     /// Fetch + decode both sidecars for one data object.
@@ -267,8 +149,8 @@ impl ObjectStore {
         &self,
         loc: &ChunkLocation,
     ) -> Result<(FrameIndex, TsIndex), StoreError> {
-        let idx = decode_index(self.get_bytes(&loc.index_key(&self.prefix)).await?)?;
-        let ts = decode_ts_index(self.get_bytes(&loc.ts_index_key(&self.prefix)).await?)?;
+        let idx = decode_index(self.get_bytes(&loc.index_key(self.prefix())).await?)?;
+        let ts = decode_ts_index(self.get_bytes(&loc.ts_index_key(self.prefix())).await?)?;
         Ok((idx, ts))
     }
 
@@ -280,12 +162,12 @@ impl ObjectStore {
         account: &str,
         log_group: &str,
     ) -> Result<Vec<ChunkLocation>, StoreError> {
-        let prefix = crate::layout::data_group_prefix(&self.prefix, account, log_group);
+        let prefix = crate::layout::data_group_prefix(self.prefix(), account, log_group);
         let keys = self.list_keys(&prefix).await?;
         Ok(keys
             .iter()
             .filter_map(|k| {
-                let parsed = ChunkLocation::parse_data_key(&self.prefix, k);
+                let parsed = ChunkLocation::parse_data_key(self.prefix(), k);
                 if parsed.is_none() {
                     tracing::warn!(key = %k, "skipping unparseable key under data prefix");
                 }
@@ -298,7 +180,7 @@ impl ObjectStore {
 #[async_trait::async_trait]
 impl ChunkSink for ObjectStore {
     fn key_prefix(&self) -> &str {
-        &self.prefix
+        self.prefix()
     }
 
     async fn put_chunk(
@@ -306,15 +188,24 @@ impl ChunkSink for ObjectStore {
         loc: &ChunkLocation,
         chunk: &crate::chunk::EncodedChunk,
     ) -> Result<PutReceipt, SinkError> {
-        let data_key = loc.data_key(&self.prefix);
-        let index_key = loc.index_key(&self.prefix);
-        let ts_index_key = loc.ts_index_key(&self.prefix);
+        let data_key = loc.data_key(self.prefix());
+        let index_key = loc.index_key(self.prefix());
+        let ts_index_key = loc.ts_index_key(self.prefix());
         // Write-after-data (DESIGN.md §6): a crash between PUTs may leave
         // data without sidecars (recoverable, re-derivable) but never a
         // sidecar pointing at data that was never acknowledged. Only the
-        // data object gets the configured storage class; the sidecar
-        // `put_bytes` calls below stay Standard by design.
-        let etag = self.put_data_bytes(&data_key, chunk.body.clone()).await?;
+        // data object gets the configured storage class — it is written via
+        // the inner `put_data_bytes`; the sidecar `put_bytes` calls below go
+        // through the inner `put_bytes`, which stays Standard by design.
+        // `put_data_bytes` returns `ObjStoreError`; convert to the core
+        // `StoreError` (field-for-field) so the existing `?` → `SinkError`
+        // path and the `StoreError::Aws { op: "PutObject", .. }` match arms in
+        // the failure tests keep working.
+        let etag = self
+            .inner
+            .put_data_bytes(&data_key, chunk.body.clone())
+            .await
+            .map_err(StoreError::from)?;
         // Sidecars are stamped with the post-PUT etag + body length before
         // encoding; any sidecar PUT failure surfaces — a half-indexed chunk
         // must fail the drain window, not silently pass.
@@ -328,25 +219,26 @@ impl ChunkSink for ObjectStore {
             etag,
             crc32c: chunk.crc32c,
             body_len: chunk.body.len() as u64,
-            storage_class: self.storage_class.as_ref().map(|sc| sc.as_str().to_owned()),
+            storage_class: self
+                .storage_class()
+                .map(|sc| sc.as_str().to_owned()),
         })
     }
 }
 
 // HTTP-free tests via aws-smithy-mocks (operation-level interception).
 // Live-S3 behavior (real checksums, real pagination) is wave 2E's
-// LocalStack E2E; these pin our request construction and error mapping.
+// LocalStack E2E; these pin the log-specific request construction (write
+// order, storage-class placement) and sidecar error surfacing. The generic
+// primitives' own tests live in the `s4-objstore` crate.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use aws_sdk_s3::error::ErrorMetadata;
-    use aws_sdk_s3::operation::get_object::GetObjectOutput;
-    use aws_sdk_s3::operation::head_object::HeadObjectOutput;
     use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
     use aws_sdk_s3::operation::put_object::{PutObjectError, PutObjectOutput};
-    use aws_sdk_s3::types::Object;
-    use aws_sdk_s3::types::error::{NoSuchKey, NotFound};
+    use aws_sdk_s3::types::{ChecksumAlgorithm, Object};
     use aws_smithy_mocks::{RuleMode, mock, mock_client};
 
     use crate::chunk::{ChunkConfig, ChunkWriter};
@@ -376,142 +268,6 @@ mod tests {
             date: "2026-06-10".into(),
             name: "1717900000000-000001".into(),
         }
-    }
-
-    #[tokio::test]
-    async fn put_bytes_sets_crc32c_and_returns_etag() {
-        let rule = mock!(aws_sdk_s3::Client::put_object)
-            .match_requests(|inp| {
-                inp.bucket() == Some("test-bucket")
-                    && inp.key() == Some("k/v")
-                    && inp.checksum_algorithm() == Some(&ChecksumAlgorithm::Crc32C)
-            })
-            .then_output(|| PutObjectOutput::builder().e_tag("\"abc123\"").build());
-        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
-        let etag = store(client)
-            .put_bytes("k/v", Bytes::from_static(b"payload"))
-            .await
-            .unwrap();
-        assert_eq!(etag.as_deref(), Some("\"abc123\""));
-        assert_eq!(rule.num_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn get_bytes_collects_body() {
-        let rule = mock!(aws_sdk_s3::Client::get_object)
-            .match_requests(|inp| inp.key() == Some("k/v"))
-            .then_output(|| {
-                GetObjectOutput::builder()
-                    .body(ByteStream::from_static(b"hello world"))
-                    .build()
-            });
-        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
-        let body = store(client).get_bytes("k/v").await.unwrap();
-        assert_eq!(body, Bytes::from_static(b"hello world"));
-    }
-
-    #[tokio::test]
-    async fn get_bytes_no_such_key_maps_to_not_found() {
-        let rule = mock!(aws_sdk_s3::Client::get_object)
-            .then_error(|| GetObjectError::NoSuchKey(NoSuchKey::builder().build()));
-        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
-        let err = store(client).get_bytes("missing").await.unwrap_err();
-        assert!(
-            matches!(err, StoreError::NotFound { ref key } if key == "missing"),
-            "got {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn get_bytes_other_error_maps_to_aws() {
-        let rule = mock!(aws_sdk_s3::Client::get_object).then_error(|| {
-            GetObjectError::generic(
-                ErrorMetadata::builder()
-                    .code("AccessDenied")
-                    .message("denied")
-                    .build(),
-            )
-        });
-        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
-        let err = store(client).get_bytes("k").await.unwrap_err();
-        match err {
-            StoreError::Aws { op, key, .. } => {
-                assert_eq!(op, "GetObject");
-                assert_eq!(key, "k");
-            }
-            other => panic!("expected Aws, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn get_range_sends_inclusive_range_header() {
-        let rule = mock!(aws_sdk_s3::Client::get_object)
-            .match_requests(|inp| inp.range() == Some("bytes=10-19"))
-            .then_output(|| {
-                GetObjectOutput::builder()
-                    .body(ByteStream::from_static(b"0123456789"))
-                    .build()
-            });
-        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
-        let body = store(client).get_range("k", 10, 20).await.unwrap();
-        assert_eq!(body.len(), 10);
-        assert_eq!(rule.num_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn get_range_empty_span_skips_the_request() {
-        // Unmatchable rule: any GetObject call would panic the mock harness.
-        let rule = mock!(aws_sdk_s3::Client::get_object)
-            .match_requests(|_| false)
-            .then_output(|| GetObjectOutput::builder().build());
-        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
-        let s = store(client);
-        assert!(s.get_range("k", 5, 5).await.unwrap().is_empty());
-        assert!(s.get_range("k", 7, 5).await.unwrap().is_empty());
-        assert_eq!(rule.num_calls(), 0);
-    }
-
-    #[tokio::test]
-    async fn list_keys_paginates_to_exhaustion() {
-        let page1 = mock!(aws_sdk_s3::Client::list_objects_v2)
-            .match_requests(|inp| {
-                inp.prefix() == Some("s4logs/data/") && inp.continuation_token().is_none()
-            })
-            .then_output(|| {
-                ListObjectsV2Output::builder()
-                    .contents(Object::builder().key("s4logs/data/a").build())
-                    .contents(Object::builder().key("s4logs/data/b").build())
-                    .is_truncated(true)
-                    .next_continuation_token("tok-1")
-                    .build()
-            });
-        let page2 = mock!(aws_sdk_s3::Client::list_objects_v2)
-            .match_requests(|inp| inp.continuation_token() == Some("tok-1"))
-            .then_output(|| {
-                ListObjectsV2Output::builder()
-                    .contents(Object::builder().key("s4logs/data/c").build())
-                    .build()
-            });
-        let client = mock_client!(aws_sdk_s3, RuleMode::Sequential, [&page1, &page2]);
-        let keys = store(client).list_keys("s4logs/data/").await.unwrap();
-        assert_eq!(
-            keys,
-            vec!["s4logs/data/a", "s4logs/data/b", "s4logs/data/c"]
-        );
-    }
-
-    #[tokio::test]
-    async fn exists_maps_head_object() {
-        let found = mock!(aws_sdk_s3::Client::head_object)
-            .match_requests(|inp| inp.key() == Some("present"))
-            .then_output(|| HeadObjectOutput::builder().build());
-        let missing = mock!(aws_sdk_s3::Client::head_object)
-            .match_requests(|inp| inp.key() == Some("absent"))
-            .then_error(|| HeadObjectError::NotFound(NotFound::builder().build()));
-        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&found, &missing]);
-        let s = store(client);
-        assert!(s.exists("present").await.unwrap());
-        assert!(!s.exists("absent").await.unwrap());
     }
 
     #[tokio::test]
@@ -612,24 +368,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(put_any.num_calls(), 3, "data + .s4index + .s4lts");
-    }
-
-    #[tokio::test]
-    async fn put_bytes_stays_standard_even_when_storage_class_configured() {
-        // Manifests go through put_bytes directly; the configured class
-        // must not leak onto them.
-        let rule = mock!(aws_sdk_s3::Client::put_object)
-            .match_requests(|inp| {
-                inp.key() == Some("s4logs/manifest/m.json") && inp.storage_class().is_none()
-            })
-            .then_output(|| PutObjectOutput::builder().build());
-        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
-        store(client)
-            .with_storage_class(Some(StorageClass::GlacierIr))
-            .put_bytes("s4logs/manifest/m.json", Bytes::from_static(b"{}"))
-            .await
-            .unwrap();
-        assert_eq!(rule.num_calls(), 1);
     }
 
     #[tokio::test]

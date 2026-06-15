@@ -419,6 +419,17 @@ pub struct ServeArgs {
     /// S3 storage class for archive data objects (sidecars stay Standard)
     #[arg(long, value_enum)]
     pub storage_class: Option<StorageClassArg>,
+
+    /// PEM certificate chain for TLS termination (leaf first, then any
+    /// intermediates). Requires --tls-key; both together enable HTTPS. v1
+    /// supports PEM only (ACME lives in the s4-tls crate for later).
+    #[arg(long, value_name = "PATH")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// PEM private key matching --tls-cert (PKCS#8 / PKCS#1 / SEC1). Requires
+    /// --tls-cert.
+    #[arg(long, value_name = "PATH")]
+    pub tls_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

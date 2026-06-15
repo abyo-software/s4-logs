@@ -1,0 +1,26 @@
+[package]
+name = "s4-objstore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Payload-agnostic S3 object store: CRC32C PUT, range GET, paginated list, storage-class control."
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-sdk-s3.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# HTTP-free SDK operation mocking (no LocalStack here). Same discipline as the
+# original s4logs-core store tests this crate is extracted from.
+aws-smithy-mocks = "0.2"
+aws-sdk-s3 = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

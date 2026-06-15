@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-06-15
+
+Reusable-layer extraction for the S4 family. **No on-disk format change** —
+the 1.x format-freeze contract (DESIGN.md §14) is intact; this release only
+adds crates, a TLS serve option, and CLI flags, all backward-compatible. The
+extracted crates are shared verbatim with the forthcoming **S4 Metrics**
+product so the family doesn't re-implement S3 I/O, observability, TLS, or EMF.
+
+### Added
+
+- **`s4-objstore`** — payload-agnostic S3 object store extracted from
+  `s4logs-core` (CRC32C-on-PUT, range GET, paginated list, data-vs-sidecar
+  storage-class handling). `s4logs-core::store::ObjectStore` is now a thin
+  wrapper over it; the core public API is unchanged.
+- **`s4-observability`** — shared `/health` + `/ready` + `/metrics` router
+  (the `/ready` probe is a `ReadinessProbe` hook), process-global Prometheus
+  recorder install, and the SIGTERM/ctrl-c shutdown future, extracted from
+  `s4logs-gateway`.
+- **`s4-tls`** — TLS termination (rustls `ServerConfig` from PEM, optional
+  ACME/Let's Encrypt, axum TLS serve with graceful shutdown). Net-new: 1.0.0
+  shipped HTTP-only ("deploy behind TLS + network boundary").
+- **`s4-emf`** — CloudWatch Embedded Metric Format parser + serializer
+  (net-new shared crate; consumed by S4 Metrics, available to the gateway).
+- **Gateway TLS** — `Gateway::serve_tls(addr, TlsConfig)` and CLI
+  `s4logs serve --tls-cert <PATH> --tls-key <PATH>` (both required together;
+  absent → HTTP as before). ACME is available in `s4-tls` but not yet exposed
+  as a CLI flag.
+
+### Changed
+
+- `s4logs-core` depends on `s4-objstore`; `s4logs-gateway` depends on
+  `s4-observability` + `s4-tls`. Internal restructuring only — downstream
+  behavior and the CLI's existing surface are unchanged.
+
 ## [1.0.0] — 2026-06-13
 
 First stable release. **The on-disk formats are now frozen for the 1.x

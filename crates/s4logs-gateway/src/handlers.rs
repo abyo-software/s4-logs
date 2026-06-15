@@ -20,9 +20,9 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use metrics::counter;
-use metrics_exporter_prometheus::PrometheusHandle;
+use s4_observability::{PrometheusHandle, ReadinessProbe};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
@@ -48,7 +48,8 @@ struct Inner {
     forward: Arc<dyn CwForward>,
     auth: AuthMode,
     /// `None` if another metrics recorder was installed first — `/metrics`
-    /// then renders empty (the co-resident recorder owns the data).
+    /// then renders empty (the co-resident recorder owns the data). Owned by
+    /// the merged [`s4_observability::health_router`].
     metrics: Option<PrometheusHandle>,
 }
 
@@ -71,10 +72,24 @@ impl AppState {
     }
 }
 
+/// Adapts the gateway's [`BufferManager`] to the observability crate's
+/// [`ReadinessProbe`] trait. `/ready` reports the buffer manager's readiness
+/// (backend probe + last flush outcome — DESIGN.md §8.4). The foreign trait /
+/// local type pairing satisfies the orphan rule.
+struct BufferReadinessProbe(Arc<BufferManager>);
+
+#[async_trait::async_trait]
+impl ReadinessProbe for BufferReadinessProbe {
+    async fn ready(&self) -> bool {
+        self.0.ready().await
+    }
+}
+
 /// Build the axum application (also used directly by tests via
-/// `tower::ServiceExt::oneshot`). The SigV4 layer wraps only the API route
-/// added before it — `/health`, `/ready`, `/metrics` are added after and
-/// stay exempt (DESIGN.md §11.2).
+/// `tower::ServiceExt::oneshot`). The SigV4 layer wraps only the API route —
+/// `/health`, `/ready`, `/metrics` live in the merged
+/// [`s4_observability::health_router`], which carries its own state and stays
+/// exempt from the API route's auth layer (DESIGN.md §11.2).
 /// Maximum accepted request body. CloudWatch `PutLogEvents` caps a batch at
 /// 1,048,576 bytes; 8 MiB leaves generous headroom for JSON overhead while
 /// bounding the pre-auth allocation a client can force (a large body would
@@ -83,6 +98,11 @@ impl AppState {
 pub const MAX_REQUEST_BODY_BYTES: usize = 8 << 20;
 
 pub fn build_app(state: AppState) -> Router {
+    // The probe and metrics handle are moved into the self-contained obs
+    // router; the auth `route_layer` only wraps the `/` API route, so the
+    // merged observability endpoints stay exempt.
+    let metrics = state.0.metrics.clone();
+    let probe: Arc<dyn ReadinessProbe> = Arc::new(BufferReadinessProbe(state.0.buffers.clone()));
     Router::new()
         .route("/", post(dispatch))
         .route_layer(middleware::from_fn_with_state(
@@ -91,10 +111,8 @@ pub fn build_app(state: AppState) -> Router {
         ))
         // Bounds the `Bytes` extractor on the auth-None dispatch path too.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .route("/health", get(|| async { "ok" }))
-        .route("/ready", get(ready))
-        .route("/metrics", get(metrics_endpoint))
         .with_state(state)
+        .merge(s4_observability::health_router(metrics, probe))
 }
 
 /// SigV4 verification (no-op for `AuthMode::None`). The body must be
@@ -152,23 +170,6 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
             .into_response()
         }
     }
-}
-
-async fn ready(State(state): State<AppState>) -> Response {
-    if state.0.buffers.ready().await {
-        (StatusCode::OK, "ready").into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response()
-    }
-}
-
-async fn metrics_endpoint(State(state): State<AppState>) -> String {
-    state
-        .0
-        .metrics
-        .as_ref()
-        .map(PrometheusHandle::render)
-        .unwrap_or_default()
 }
 
 fn parse_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {

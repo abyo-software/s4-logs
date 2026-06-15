@@ -6,10 +6,15 @@ members = [
     "crates/s4logs-gateway",
     "crates/s4logs-cli",
     "crates/s4logs-e2e",
+    # v1.1.0: reusable layers extracted for the S4 family (shared with s4-metrics).
+    "crates/s4-objstore",
+    "crates/s4-observability",
+    "crates/s4-tls",
+    "crates/s4-emf",
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -25,6 +30,12 @@ categories = ["compression", "command-line-utilities"]
 # container is NOT used (we write standard RFC 8878 zstd frames — DESIGN.md
 # §4). Pinned to the v1.0.0 tag: the S4IX format is frozen for 1.x.
 s4-codec = { git = "https://github.com/abyo-software/s4", tag = "v1.0.0" }
+
+# v1.1.0 reusable layers (path deps — also consumed by the s4-metrics workspace).
+s4-objstore = { path = "crates/s4-objstore" }
+s4-observability = { path = "crates/s4-observability" }
+s4-tls = { path = "crates/s4-tls" }
+s4-emf = { path = "crates/s4-emf" }
 
 # NOTE: the AWS SDK crates pull a legacy rustls 0.21 / rustls-webpki 0.101.7
 # connector that is compiled but never the active HTTPS client (we use the

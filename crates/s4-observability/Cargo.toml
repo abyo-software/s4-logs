@@ -1,0 +1,27 @@
+[package]
+name = "s4-observability"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Shared health/ready/metrics endpoints, Prometheus recorder install, and shutdown signal for S4 daemons."
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+metrics-exporter-prometheus.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# `metrics::counter!` exercises the installed recorder in the /metrics render
+# test; the dependency is test-only (the crate itself never records metrics).
+metrics.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
