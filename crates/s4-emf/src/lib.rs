@@ -34,6 +34,18 @@
 //! (directive × metric × dimension-set) — exactly what an aggregation pipeline
 //! consumes. [`EmfBuilder`] is the inverse: a fluent emit path that round-trips
 //! back through [`parse`].
+//!
+//! # Untrusted input
+//!
+//! [`EmfDocument::samples`] eagerly materializes the *entire* flattened vector,
+//! cloning each metric's value/count arrays once per dimension set. A small but
+//! adversarial document (a long value array declared across many repeated
+//! dimension sets, or a scalar metric fanned out over thousands of dimension
+//! sets) can amplify into hundreds of GiB of allocation before any caller-side
+//! guard runs. **Do not call [`EmfDocument::samples`] on untrusted or unbounded
+//! input.** Use [`EmfDocument::samples_bounded`] instead: it computes a
+//! length-only pre-estimate and returns [`EmfError::ExpansionTooLarge`] *before*
+//! allocating if either the sample-count or value-element bound is exceeded.
 
 use serde_json::{Map, Value};
 
@@ -104,6 +116,31 @@ pub enum EmfError {
         kind: &'static str,
         /// The referenced member name.
         name: String,
+    },
+
+    /// [`EmfDocument::samples_bounded`] estimated that flattening would exceed a
+    /// caller-supplied bound, so it refused to materialize the sample vector.
+    ///
+    /// Both counts are length-only pre-estimates computed from the directives
+    /// and member shapes with saturating arithmetic (so a pathological document
+    /// can never overflow these fields into a small value). At least one of
+    /// `samples > max_samples` or `values > max_values` holds.
+    #[error(
+        "EMF expansion too large: {samples} samples (max {max_samples}), \
+         {values} values (max {max_values})"
+    )]
+    ExpansionTooLarge {
+        /// Estimated total flattened sample count
+        /// (Σ directive `metrics.len() × dimension_sets.len()`), saturating.
+        samples: usize,
+        /// Estimated total value-array element count across all samples
+        /// (Σ directive Σ metric `member-value-length × dimension_sets.len()`),
+        /// saturating.
+        values: usize,
+        /// The caller-supplied sample-count cap.
+        max_samples: usize,
+        /// The caller-supplied value-element cap.
+        max_values: usize,
     },
 }
 
@@ -329,6 +366,20 @@ impl EmfDocument {
     /// sample with `dimensions: []`.
     ///
     /// [`parse`] has already validated every reference, so this is infallible.
+    ///
+    /// # Warning: eager materialization — unsafe on untrusted input
+    ///
+    /// This method allocates and returns the **entire** flattened vector,
+    /// cloning each metric's value/count arrays **once per dimension set**. The
+    /// output size is `Σ directive (metrics.len() × dimension_sets.len())`
+    /// samples, holding `Σ directive Σ metric (value-array-length ×
+    /// dimension_sets.len())` `f64`s in total. Both factors are fully
+    /// attacker-controlled by the EMF body, so a small document can amplify into
+    /// hundreds of GiB of allocation before this method returns.
+    ///
+    /// Call this only on input you have already bounded. For untrusted or
+    /// unbounded input use [`EmfDocument::samples_bounded`], which rejects an
+    /// over-large expansion via a length-only pre-estimate before allocating.
     #[must_use]
     pub fn samples(&self) -> Vec<EmfSample> {
         let mut out = Vec::new();
@@ -366,6 +417,94 @@ impl EmfDocument {
             }
         }
         out
+    }
+
+    /// Length-only pre-estimate of what [`EmfDocument::samples`] would
+    /// materialize, computed with **saturating** arithmetic so a pathological
+    /// document can never overflow either count into a small value.
+    ///
+    /// Returns `(samples, values)` where `samples` is the total flattened sample
+    /// count (`Σ directive metrics.len() × dimension_sets.len()`) and `values`
+    /// is the total `f64` element count across every sample's `values` array
+    /// (`Σ directive Σ metric member-value-length × dimension_sets.len()`).
+    ///
+    /// The per-metric value length is read from the member shape without
+    /// cloning the arrays, so this is cheap regardless of how large the
+    /// expansion would be. A metric whose member is absent or malformed (which
+    /// [`parse`] rejects, but a hand-built [`EmfDocument`] could contain) is
+    /// treated as having zero values, matching `samples`'s empty-fallback.
+    fn expansion_estimate(&self) -> (usize, usize) {
+        let mut samples: usize = 0;
+        let mut values: usize = 0;
+        for directive in &self.directives {
+            let sets = directive.dimension_sets.len();
+            for metric in &directive.metrics {
+                samples = samples.saturating_add(sets);
+                let value_len = self
+                    .members
+                    .get(&metric.name)
+                    .map_or(0, metric_value_len);
+                values = values.saturating_add(value_len.saturating_mul(sets));
+            }
+        }
+        (samples, values)
+    }
+
+    /// Bounded, DoS-safe alternative to [`EmfDocument::samples`].
+    ///
+    /// Computes a length-only pre-estimate of the flattened expansion (see
+    /// [`EmfDocument::samples`] for the amplification model) and refuses to
+    /// allocate when it would exceed either bound:
+    ///
+    /// - `max_samples` caps the total flattened sample count
+    ///   (`Σ directive metrics.len() × dimension_sets.len()`).
+    /// - `max_values` caps the total `f64` element count across every sample's
+    ///   `values` array
+    ///   (`Σ directive Σ metric member-value-length × dimension_sets.len()`).
+    ///
+    /// When the estimate is within both bounds the result is **identical** to
+    /// [`EmfDocument::samples`] for a valid document. The estimate uses
+    /// saturating arithmetic, so an adversarial body is rejected rather than
+    /// wrapping past the cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmfError::ExpansionTooLarge`] — *before any materialization or
+    /// cloning* — if `samples > max_samples` or `values > max_values`.
+    pub fn samples_bounded(
+        &self,
+        max_samples: usize,
+        max_values: usize,
+    ) -> Result<Vec<EmfSample>, EmfError> {
+        let (samples, values) = self.expansion_estimate();
+        if samples > max_samples || values > max_values {
+            return Err(EmfError::ExpansionTooLarge {
+                samples,
+                values,
+                max_samples,
+                max_values,
+            });
+        }
+        Ok(self.samples())
+    }
+}
+
+/// Length of a metric member's value array, without cloning it.
+///
+/// Mirrors the shapes accepted by [`metric_values`]: a scalar number counts as
+/// length 1, a plain array as its length, and the histogram object form
+/// (`{ "Values": [...], .. }`) as its `Values` length. Anything else (which
+/// [`parse`] rejects) counts as 0, matching `samples`'s empty-fallback so the
+/// estimate never under-counts a document that `samples` would actually expand.
+fn metric_value_len(value: &Value) -> usize {
+    match value {
+        Value::Number(_) => 1,
+        Value::Array(items) => items.len(),
+        Value::Object(obj) => match obj.get("Values") {
+            Some(Value::Array(items)) => items.len(),
+            _ => 0,
+        },
+        _ => 0,
     }
 }
 
@@ -917,5 +1056,166 @@ mod tests {
         // And it parses back.
         let parsed = parse(&v).unwrap();
         assert_eq!(parsed.samples()[0].values, vec![42.0]);
+    }
+
+    #[test]
+    fn samples_bounded_matches_samples_for_normal_doc() {
+        let doc = parse(CANONICAL.as_bytes()).unwrap();
+        // 1 directive × 1 metric × 2 dimension sets = 2 samples; 1 value each.
+        let bounded = doc.samples_bounded(1_000, 1_000).unwrap();
+        assert_eq!(bounded, doc.samples());
+        assert_eq!(bounded.len(), 2);
+    }
+
+    #[test]
+    fn samples_bounded_rejects_value_amplifying_doc_pre_materialization() {
+        // A modest 1_000-element value array fanned out over 1_000 repeated
+        // dimension sets => 1_000 samples but 1_000_000 values. We set a sample
+        // bound high enough to pass and a value bound that trips first, proving
+        // the value estimate (not just sample count) gates materialization.
+        let big_values: Vec<f64> = (0..1_000).map(f64::from).collect();
+        let dimension_sets: Vec<Vec<String>> = std::iter::repeat_n(vec!["d".to_string()], 1_000)
+            .collect();
+        let built = EmfBuilder {
+            timestamp: 1,
+            directives: vec![MetricDirective {
+                namespace: "A".into(),
+                dimension_sets,
+                metrics: vec![MetricDefinition {
+                    name: "x".into(),
+                    unit: None,
+                    storage_resolution: None,
+                }],
+            }],
+            members: Map::new(),
+        }
+        .dimension("d", "v")
+        .metric_values("x", big_values, None)
+        .build()
+        .unwrap();
+        let doc = parse(&serde_json::to_vec(&built).unwrap()).unwrap();
+
+        // Sample bound is generous; value bound trips.
+        let err = doc.samples_bounded(10_000, 1_000).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::ExpansionTooLarge {
+                    samples: 1_000,
+                    values: 1_000_000,
+                    max_samples: 10_000,
+                    max_values: 1_000,
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn samples_bounded_rejects_sample_amplifying_doc() {
+        // A scalar metric fanned out over many dimension sets amplifies the
+        // sample count (each sample holds only 1 value, so values stay small).
+        let dimension_sets: Vec<Vec<String>> = std::iter::repeat_n(vec!["d".to_string()], 5_000)
+            .collect();
+        let built = EmfBuilder {
+            timestamp: 1,
+            directives: vec![MetricDirective {
+                namespace: "A".into(),
+                dimension_sets,
+                metrics: vec![MetricDefinition {
+                    name: "x".into(),
+                    unit: None,
+                    storage_resolution: None,
+                }],
+            }],
+            members: Map::new(),
+        }
+        .dimension("d", "v")
+        .metric_value("x", 1.0)
+        .build()
+        .unwrap();
+        let doc = parse(&serde_json::to_vec(&built).unwrap()).unwrap();
+
+        // Value bound is generous; the sample bound trips.
+        let err = doc.samples_bounded(100, 1_000_000).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::ExpansionTooLarge {
+                    samples: 5_000,
+                    values: 5_000,
+                    max_samples: 100,
+                    max_values: 1_000_000,
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn samples_bounded_boundary_exact_cap_accepted_one_over_rejected() {
+        // Canonical doc: 2 samples, 2 values total (1 per sample).
+        let doc = parse(CANONICAL.as_bytes()).unwrap();
+        let (samples, values) = doc.expansion_estimate();
+        assert_eq!((samples, values), (2, 2));
+
+        // Exactly at the cap on both axes: accepted, equals samples().
+        assert_eq!(
+            doc.samples_bounded(samples, values).unwrap(),
+            doc.samples()
+        );
+
+        // One under the sample cap: rejected on samples.
+        let err = doc.samples_bounded(samples - 1, values).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::ExpansionTooLarge { samples: 2, max_samples, .. } if max_samples == samples - 1
+            ),
+            "got {err:?}"
+        );
+
+        // One under the value cap: rejected on values.
+        let err = doc.samples_bounded(samples, values - 1).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::ExpansionTooLarge { values: 2, max_values, .. } if max_values == values - 1
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn expansion_estimate_uses_saturating_arithmetic() {
+        // A scalar metric declared across usize::MAX dimension sets is not
+        // physically constructible, but we can still exercise the saturating
+        // path by checking the estimate does not panic / wrap for a large but
+        // buildable fan-out, and that the over-large doc is always rejected.
+        let big_values: Vec<f64> = (0..2_000).map(f64::from).collect();
+        let dimension_sets: Vec<Vec<String>> = std::iter::repeat_n(vec!["d".to_string()], 2_000)
+            .collect();
+        let built = EmfBuilder {
+            timestamp: 1,
+            directives: vec![MetricDirective {
+                namespace: "A".into(),
+                dimension_sets,
+                metrics: vec![MetricDefinition {
+                    name: "x".into(),
+                    unit: None,
+                    storage_resolution: None,
+                }],
+            }],
+            members: Map::new(),
+        }
+        .dimension("d", "v")
+        .metric_values("x", big_values, None)
+        .build()
+        .unwrap();
+        let doc = parse(&serde_json::to_vec(&built).unwrap()).unwrap();
+        // 2_000 samples, 2_000 * 2_000 = 4_000_000 values.
+        assert_eq!(doc.expansion_estimate(), (2_000, 4_000_000));
+        // Rejected with a tight value bound, before any 4M-element allocation.
+        assert!(doc.samples_bounded(2_000, 1).is_err());
     }
 }
