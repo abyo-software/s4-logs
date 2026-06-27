@@ -421,8 +421,9 @@ pub struct ServeArgs {
     pub storage_class: Option<StorageClassArg>,
 
     /// PEM certificate chain for TLS termination (leaf first, then any
-    /// intermediates). Requires --tls-key; both together enable HTTPS. v1
-    /// supports PEM only (ACME lives in the s4-tls crate for later).
+    /// intermediates). Requires --tls-key; both together enable HTTPS.
+    /// Mutually exclusive with the --acme-* flags (pick PEM or ACME, not
+    /// both).
     #[arg(long, value_name = "PATH")]
     pub tls_cert: Option<PathBuf>,
 
@@ -430,6 +431,34 @@ pub struct ServeArgs {
     /// --tls-cert.
     #[arg(long, value_name = "PATH")]
     pub tls_key: Option<PathBuf>,
+
+    /// SNI domain to obtain a Let's Encrypt certificate for via ACME
+    /// TLS-ALPN-01. Repeat the flag for SAN (e.g. `--acme-domain a.example
+    /// --acme-domain b.example`). Requires --acme-contact and
+    /// --acme-cache-dir; mutually exclusive with --tls-cert / --tls-key.
+    /// The listener must be reachable from the ACME server on the bound port
+    /// (TLS-ALPN-01 shares the TLS port; typically :443 in production).
+    #[arg(long, value_name = "DOMAIN")]
+    pub acme_domain: Vec<String>,
+
+    /// Contact address for the ACME account (e.g. ops@example.com). The
+    /// `mailto:` scheme is added automatically when absent. Repeat the flag
+    /// for multiple contacts. Required when --acme-domain is given.
+    #[arg(long, value_name = "EMAIL")]
+    pub acme_contact: Vec<String>,
+
+    /// Directory used to cache the ACME account key and issued certificates
+    /// across restarts. Required when --acme-domain is given (omitting it
+    /// would re-register on every restart and trip Let's Encrypt rate
+    /// limits). Must be writable by the s4logs process.
+    #[arg(long, value_name = "PATH")]
+    pub acme_cache_dir: Option<PathBuf>,
+
+    /// Use the Let's Encrypt **staging** environment instead of production.
+    /// Staging has relaxed rate limits but issues untrusted certificates —
+    /// use it to validate the configuration before going live.
+    #[arg(long, default_value_t = false)]
+    pub acme_staging: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

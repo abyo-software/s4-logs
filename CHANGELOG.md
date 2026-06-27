@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] — 2026-06-27
+
+Patch release wrapping up the two follow-ups left dangling at v1.1.0: an EMF
+DoS guard in `s4-emf` and the CLI surface for the ACME path that already
+existed in `s4-tls`. **No on-disk format change** — the 1.x format-freeze
+contract (DESIGN.md §14) is intact.
+
+**SemVer note.** A strict reading would version this as 1.2.0 (the EMF
+`samples_bounded` method and the `--acme-*` CLI flags are public-API
+additions). We intentionally ship it as 1.1.1 because both items are
+follow-ups to v1.1.0 that should have been included there — the ACME path
+was already in `s4-tls` and just needed a CLI surface; the EMF DoS guard
+was a v1.1.0-era omission. Existing code that called v1.1.0 surfaces is
+unaffected.
+
+### Added
+
+- **`s4-emf::EmfDocument::samples_bounded(max_samples, max_values)`** — a
+  bounded version of `samples()` that rejects EMF expansion DoS *before* any
+  materialization. An adversarial document (e.g. a long `values` array
+  declared across many repeated dimension sets) amplifies into a
+  multiplicative blow-up in cloned `f64` element count; `samples_bounded`
+  computes a length-only pre-estimate with saturating arithmetic — counting
+  both `values` and `counts` for histogram members, since `samples()` clones
+  both per dimension set — and returns `EmfError::ExpansionTooLarge` when
+  either cap would be exceeded. For valid documents it returns the same
+  `Vec<EmfSample>` as `samples()`. Untrusted input should call
+  `samples_bounded`; `samples()` is retained for trusted callers and is now
+  documented as such.
+- **`s4logs serve --acme-domain` / `--acme-contact` / `--acme-cache-dir` /
+  `--acme-staging`** — CLI surface for the ACME (Let's Encrypt) TLS path the
+  `s4-tls` crate has supported since v1.1.0. Mutually exclusive with
+  `--tls-cert` / `--tls-key`; `--acme-contact` and `--acme-cache-dir` are
+  required when `--acme-domain` is set. Uses the TLS-ALPN-01 challenge on
+  the same socket as regular traffic.
+
+### Fixed
+
+- Documentation on `EmfDocument::samples()` now warns explicitly that it is
+  unbounded and steers untrusted callers to `samples_bounded()`.
+- **`s4-emf::parse` is now non-allocating during validation, and
+  validation is memoized per top-level member.** Previous versions called
+  `metric_values()` / `dimension_value()` to validate each metric and
+  dimension reference, which materialized a `Vec<f64>` (and the histogram
+  `Counts` vec) per metric reference and cloned the dimension `String` per
+  dimension reference. A document with a large metric array — or one that
+  referenced the same metric/dimension from several directives or
+  dimension sets — could drive substantial parse-time allocation and CPU
+  before any `samples_bounded` cap ran. New `validate_metric_value` and
+  `validate_dimension_value` walk the same shape constraints without
+  allocating, `parse()` calls them through a `HashSet<&str>` so each
+  top-level member is validated at most once, and the allocating
+  `metric_values()` is now reserved for `samples()`.
+- `EmfDocument::samples()` skips a directive whose `Dimensions: []` is empty
+  before allocating the metric's `(values, counts)` vectors, so a directive
+  that declares a huge `Values` array but emits no samples never clones it.
+
 ## [1.1.0] — 2026-06-15
 
 Reusable-layer extraction for the S4 family. **No on-disk format change** —

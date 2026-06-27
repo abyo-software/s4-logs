@@ -3318,7 +3318,7 @@ dependencies = [
 
 [[package]]
 name = "s4-emf"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3327,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "s4-objstore"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "aws-sdk-s3",
  "aws-smithy-mocks",
@@ -3339,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "s4-observability"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3352,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "s4-tls"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "axum",
  "axum-server",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "s4logs-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -3396,7 +3396,7 @@ dependencies = [
 
 [[package]]
 name = "s4logs-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -3421,7 +3421,7 @@ dependencies = [
 
 [[package]]
 name = "s4logs-drain"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "aws-sdk-cloudwatchlogs",
@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "s4logs-e2e"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -3461,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "s4logs-gateway"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "aws-credential-types",
