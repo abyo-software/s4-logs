@@ -70,6 +70,15 @@ pub fn parse_duration_ms(s: &str) -> Result<i64, String> {
     i64::try_from(d.as_millis()).map_err(|_| format!("duration {s:?} overflows i64 ms"))
 }
 
+/// [`parse_duration_ms`] that additionally accepts a bare `0` — the
+/// feature-off value for flags like `--reconcile-every 0` (DESIGN.md §15).
+pub fn parse_duration_ms_or_zero(s: &str) -> Result<i64, String> {
+    if s.trim() == "0" {
+        return Ok(0);
+    }
+    parse_duration_ms(s)
+}
+
 /// Parse a byte size: plain digits = bytes; decimal suffixes `kB/MB/GB/TB`
 /// (powers of 1000) and binary `KiB/MiB/GiB/TiB` (powers of 1024),
 /// case-insensitive. Integers only.
@@ -177,6 +186,18 @@ mod tests {
         assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
         assert_eq!(parse_duration("2d").unwrap(), Duration::from_secs(172_800));
         assert_eq!(parse_duration_ms("1h").unwrap(), 3_600_000);
+    }
+
+    #[test]
+    fn duration_or_zero_accepts_bare_zero_only() {
+        assert_eq!(parse_duration_ms_or_zero("0").unwrap(), 0);
+        assert_eq!(parse_duration_ms_or_zero(" 0 ").unwrap(), 0);
+        assert_eq!(parse_duration_ms_or_zero("0s").unwrap(), 0);
+        assert_eq!(parse_duration_ms_or_zero("24h").unwrap(), 86_400_000);
+        assert!(
+            parse_duration_ms_or_zero("60").is_err(),
+            "non-zero bare numbers still need a unit"
+        );
     }
 
     #[test]

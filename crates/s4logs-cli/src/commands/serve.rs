@@ -7,8 +7,8 @@ use anyhow::{Context, Result};
 use s4logs_core::chunk::ChunkConfig;
 use s4logs_core::store::ObjectStore;
 use s4logs_gateway::{
-    AuthMode, CwForward, Gateway, GatewayConfig, NoopCwForward, ProbedStore, RoutingConfig,
-    SdkCwForward, TlsConfig,
+    AuthMode, CwForward, Gateway, GatewayConfig, Keyring, NoopCwForward, ProbedStore,
+    RoutingConfig, SdkCwForward, TlsConfig,
 };
 
 use crate::aws;
@@ -214,6 +214,51 @@ fn validate_dns_name(raw: &str, trimmed: &str) -> Result<(), UsageError> {
     Ok(())
 }
 
+/// Resolve `--auth-mode` / `--auth-access-key` / `--auth-secret` /
+/// `--auth-keyring` into the gateway [`AuthMode`].
+///
+/// In sigv4 mode exactly one credential source must be given: a TOML keyring
+/// file (multi-key, optional operator-issued session tokens) or the legacy
+/// single access-key/secret pair. clap already rejects mixing them
+/// (`conflicts_with`); the match here re-checks defensively because the env
+/// fallbacks (`S4LOGS_AUTH_*`) bypass clap conflict tracking.
+fn resolve_auth(args: &ServeArgs) -> Result<AuthMode, UsageError> {
+    Ok(match args.auth_mode {
+        AuthModeArg::None => {
+            if args.auth_access_key.is_some()
+                || args.auth_secret.is_some()
+                || args.auth_keyring.is_some()
+            {
+                tracing::warn!(
+                    "--auth-access-key/--auth-secret/--auth-keyring are ignored \
+                     without --auth-mode sigv4"
+                );
+            }
+            AuthMode::None
+        }
+        AuthModeArg::Sigv4 => {
+            match (&args.auth_keyring, &args.auth_access_key, &args.auth_secret) {
+                (Some(path), None, None) => {
+                    let keyring = Keyring::from_toml_file(path).map_err(|e| {
+                        UsageError(format!("--auth-keyring {}: {e}", path.display()))
+                    })?;
+                    AuthMode::SigV4 { keyring }
+                }
+                (None, Some(access_key), Some(secret_key)) => {
+                    AuthMode::sigv4_single(access_key.clone(), secret_key.clone())
+                }
+                _ => {
+                    return Err(UsageError(
+                        "--auth-mode sigv4 requires --auth-keyring, or --auth-access-key \
+                         and --auth-secret (or S4LOGS_AUTH_ACCESS_KEY / S4LOGS_AUTH_SECRET)"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    })
+}
+
 pub async fn run(global: &GlobalArgs, args: &ServeArgs) -> Result<()> {
     let bucket = global.require_bucket()?;
     let account = global.require_account()?;
@@ -232,30 +277,7 @@ pub async fn run(global: &GlobalArgs, args: &ServeArgs) -> Result<()> {
         None => RoutingConfig::default(), // everything → s3
     };
 
-    let auth = match args.auth_mode {
-        AuthModeArg::None => {
-            if args.auth_access_key.is_some() || args.auth_secret.is_some() {
-                tracing::warn!(
-                    "--auth-access-key/--auth-secret are ignored without --auth-mode sigv4"
-                );
-            }
-            AuthMode::None
-        }
-        AuthModeArg::Sigv4 => match (&args.auth_access_key, &args.auth_secret) {
-            (Some(access_key), Some(secret_key)) => AuthMode::SigV4 {
-                access_key: access_key.clone(),
-                secret_key: secret_key.clone(),
-            },
-            _ => {
-                return Err(UsageError(
-                    "--auth-mode sigv4 requires --auth-access-key and --auth-secret \
-                     (or S4LOGS_AUTH_ACCESS_KEY / S4LOGS_AUTH_SECRET)"
-                        .into(),
-                )
-                .into());
-            }
-        },
-    };
+    let auth = resolve_auth(args)?;
 
     let clients = aws::load(global).await;
     let store = ObjectStore::new(clients.s3(), bucket, &global.prefix)
@@ -366,6 +388,91 @@ mod tests {
         let args = serve_args(&["--tls-cert", "/c.pem"]);
         let err = resolve_tls(&args).expect_err("cert alone must be a usage error");
         assert!(err.0.contains("--tls-key"), "message: {}", err.0);
+    }
+
+    #[test]
+    fn auth_keyring_conflicts_with_single_pair_flags() {
+        for pair_flag in [
+            &["--auth-access-key", "AKID"][..],
+            &["--auth-secret", "sec"][..],
+        ] {
+            let argv: Vec<&str> = ["s4logs", "serve", "--auth-keyring", "/k.toml"]
+                .iter()
+                .copied()
+                .chain(pair_flag.iter().copied())
+                .collect();
+            assert!(
+                Cli::try_parse_from(argv).is_err(),
+                "--auth-keyring with {} must be a clap conflict",
+                pair_flag[0]
+            );
+        }
+    }
+
+    #[test]
+    fn auth_none_ignores_credential_flags() {
+        let args = serve_args(&["--auth-access-key", "AKID", "--auth-secret", "sec"]);
+        assert!(matches!(resolve_auth(&args).unwrap(), AuthMode::None));
+    }
+
+    #[test]
+    fn auth_sigv4_single_pair_resolves() {
+        let args = serve_args(&[
+            "--auth-mode",
+            "sigv4",
+            "--auth-access-key",
+            "AKID",
+            "--auth-secret",
+            "sec",
+        ]);
+        match resolve_auth(&args).unwrap() {
+            AuthMode::SigV4 { keyring } => assert_eq!(keyring.len(), 1),
+            other => panic!("expected SigV4, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auth_sigv4_keyring_file_resolves_multi_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[key]]
+access_key_id = "AKIDA"
+secret_access_key = "s1"
+
+[[key]]
+access_key_id = "AKIDB"
+secret_access_key = "s2"
+session_token = "tok"
+"#,
+        )
+        .unwrap();
+        let path_str = path.to_str().unwrap();
+        let args = serve_args(&["--auth-mode", "sigv4", "--auth-keyring", path_str]);
+        match resolve_auth(&args).unwrap() {
+            AuthMode::SigV4 { keyring } => assert_eq!(keyring.len(), 2),
+            other => panic!("expected SigV4, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auth_sigv4_keyring_parse_error_is_usage_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.toml");
+        std::fs::write(&path, "not toml [").unwrap();
+        let path_str = path.to_str().unwrap();
+        let args = serve_args(&["--auth-mode", "sigv4", "--auth-keyring", path_str]);
+        let err = resolve_auth(&args).expect_err("bad keyring must be a usage error");
+        assert!(err.0.contains("--auth-keyring"), "message: {}", err.0);
+    }
+
+    #[test]
+    fn auth_sigv4_without_credentials_is_usage_error() {
+        let args = serve_args(&["--auth-mode", "sigv4"]);
+        let err = resolve_auth(&args).expect_err("sigv4 without creds must be a usage error");
+        assert!(err.0.contains("--auth-keyring"), "message: {}", err.0);
     }
 
     #[test]

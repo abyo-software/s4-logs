@@ -20,7 +20,14 @@ path = "src/main.rs"
 s4logs-core = { path = "../s4logs-core" }
 s4logs-drain = { path = "../s4logs-drain" }
 s4logs-gateway = { path = "../s4logs-gateway" }
+# `drain --follow --metrics-addr` serves the shared /health /ready /metrics
+# router and installs the (process-global) Prometheus recorder (DESIGN.md §15.2).
+s4-observability.workspace = true
 anyhow.workspace = true
+# The `ReadinessProbe` impl for the follow loop's /ready endpoint.
+async-trait.workspace = true
+# Serving the s4-observability health router on --metrics-addr.
+axum.workspace = true
 aws-config.workspace = true
 # `plan` reads AWS/Logs IncomingBytes via GetMetricData (CloudWatch Metrics,
 # a different service/SDK from CloudWatch Logs).

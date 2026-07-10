@@ -25,7 +25,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn selector(args: &DrainArgs) -> Result<GroupSelector> {
+pub(super) fn selector(args: &DrainArgs) -> Result<GroupSelector> {
     if args.all {
         return Ok(GroupSelector::All);
     }
@@ -37,6 +37,10 @@ fn selector(args: &DrainArgs) -> Result<GroupSelector> {
 }
 
 pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
+    if args.follow {
+        // Resident-archiver mode (DESIGN.md §15) — separate wiring.
+        return super::follow::run(global, args).await;
+    }
     if let (Some(f), Some(t)) = (args.from, args.to)
         && f >= t
     {
@@ -330,7 +334,7 @@ fn reconcile_lines(r: &ReconcileReport) -> Vec<String> {
 /// Throttled stderr renderer for `--progress`. Window lifecycle events are
 /// always printed; per-page events are sampled (one line per 5 s) so a
 /// 90-minute drain stays readable.
-fn progress_renderer() -> impl Fn(ProgressEvent) + Send + Sync + 'static {
+pub(super) fn progress_renderer() -> impl Fn(ProgressEvent) + Send + Sync + 'static {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     let last_page = Mutex::new(Instant::now() - Duration::from_secs(10));

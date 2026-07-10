@@ -239,6 +239,59 @@ pub struct DrainArgs {
     /// Periodic progress lines on stderr (windows, pages, objects)
     #[arg(long)]
     pub progress: bool,
+
+    /// Run as a resident archiver: re-discover the selected groups and
+    /// drain their newly completed windows every --interval until
+    /// SIGTERM/ctrl-c. Follow owns the drain range and repair schedule,
+    /// so it conflicts with --from / --to / --dry-run / --reconcile
+    #[arg(long, conflicts_with_all = ["from", "to", "dry_run", "reconcile"])]
+    pub follow: bool,
+
+    /// Tick period between follow drain passes
+    #[arg(
+        long,
+        default_value = "5m",
+        value_parser = timearg::parse_duration_ms,
+        requires = "follow"
+    )]
+    pub interval: i64,
+
+    /// Only archive events older than this — a standing guard against
+    /// CloudWatch ingestion lag (measured 3-5.5 min) plus agent delivery
+    /// delay
+    #[arg(
+        long,
+        default_value = "1h",
+        value_parser = timearg::parse_duration_ms,
+        requires = "follow"
+    )]
+    pub min_age: i64,
+
+    /// How often follow runs a reconcile sweep over the recent past
+    /// (0 = never). A sweep re-pages full windows, so it costs about as
+    /// much CloudWatch time as draining --reconcile-depth
+    #[arg(
+        long,
+        default_value = "24h",
+        value_parser = timearg::parse_duration_ms_or_zero,
+        requires = "follow"
+    )]
+    pub reconcile_every: i64,
+
+    /// How far back each reconcile sweep re-pages
+    #[arg(
+        long,
+        default_value = "48h",
+        value_parser = timearg::parse_duration_ms,
+        requires = "follow"
+    )]
+    pub reconcile_depth: i64,
+
+    /// Serve /health, /ready and /metrics (Prometheus) on this address
+    /// while following. /ready is 503 until the first successful tick and
+    /// reflects the most recent tick's outcome afterwards
+    #[arg(long, value_name = "IP:PORT", requires = "follow")]
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 /// CLI face of `aws_sdk_s3::types::StorageClass` (only classes that make
@@ -399,18 +452,33 @@ pub struct ServeArgs {
     pub wal_dir: Option<PathBuf>,
 
     /// Require SigV4 on incoming requests, verified against
-    /// --auth-access-key / --auth-secret (DESIGN.md §11.2)
+    /// --auth-access-key / --auth-secret or --auth-keyring (DESIGN.md §11.2)
     #[arg(long, value_enum, default_value_t = AuthModeArg::None)]
     pub auth_mode: AuthModeArg,
 
     /// Access key id clients must sign with (sigv4 mode)
-    #[arg(long, env = "S4LOGS_AUTH_ACCESS_KEY")]
+    #[arg(long, env = "S4LOGS_AUTH_ACCESS_KEY", conflicts_with = "auth_keyring")]
     pub auth_access_key: Option<String>,
 
     /// Secret access key for signature verification (sigv4 mode).
     /// Prefer the env var over the flag (process lists leak flag values).
-    #[arg(long, env = "S4LOGS_AUTH_SECRET", hide_env_values = true)]
+    #[arg(
+        long,
+        env = "S4LOGS_AUTH_SECRET",
+        hide_env_values = true,
+        conflicts_with = "auth_keyring"
+    )]
     pub auth_secret: Option<String>,
+
+    /// TOML keyring for sigv4 mode: `[[key]]` entries with `access_key_id`,
+    /// `secret_access_key` and optional `session_token` — verifies multiple
+    /// clients and operator-issued session-token triples. Mutually exclusive
+    /// with --auth-access-key/--auth-secret. The gateway cannot validate
+    /// IAM/STS-issued temporary credentials offline; tokens here are static
+    /// operator-distributed values. Keep the file mode 0600 (a group/other-
+    /// readable keyring logs a warning).
+    #[arg(long, value_name = "FILE")]
+    pub auth_keyring: Option<PathBuf>,
 
     /// Total uncompressed buffer cap before backpressure (503) kicks in
     #[arg(long, default_value = "256MiB", value_parser = timearg::parse_size_bytes)]
@@ -586,6 +654,111 @@ mod tests {
                 assert_eq!(d.group_concurrency, 1, "sequential by default");
             }
             other => panic!("expected drain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drain_follow_conflicts_with_range_dry_run_and_reconcile() {
+        // --follow owns the range and the repair schedule (DESIGN.md §15.2).
+        for extra in [
+            &["--from", "0"][..],
+            &["--to", "1"][..],
+            &["--dry-run"][..],
+            &["--reconcile"][..],
+        ] {
+            let argv: Vec<&str> = ["s4logs", "drain", "--log-group", "/g", "--follow"]
+                .iter()
+                .copied()
+                .chain(extra.iter().copied())
+                .collect();
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "--follow must conflict with {extra:?}"
+            );
+        }
+        // Retention flags DO combine with --follow (§15.1 retention gate).
+        assert!(
+            Cli::try_parse_from([
+                "s4logs",
+                "drain",
+                "--log-group",
+                "/g",
+                "--follow",
+                "--retention-days",
+                "7",
+                "--apply-retention",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn drain_follow_defaults_and_flag_parsing() {
+        let cli =
+            Cli::try_parse_from(["s4logs", "drain", "--log-group", "/g", "--follow"]).unwrap();
+        match cli.cmd {
+            Cmd::Drain(d) => {
+                assert!(d.follow);
+                assert_eq!(d.interval, 5 * 60_000, "5m default");
+                assert_eq!(d.min_age, 3_600_000, "1h default");
+                assert_eq!(d.reconcile_every, 24 * 3_600_000, "24h default");
+                assert_eq!(d.reconcile_depth, 48 * 3_600_000, "48h default");
+                assert!(d.metrics_addr.is_none());
+            }
+            other => panic!("expected drain, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "s4logs",
+            "drain",
+            "--all",
+            "--follow",
+            "--interval",
+            "30s",
+            "--min-age",
+            "5m",
+            "--reconcile-every",
+            "0",
+            "--reconcile-depth",
+            "72h",
+            "--metrics-addr",
+            "127.0.0.1:9184",
+        ])
+        .unwrap();
+        match cli.cmd {
+            Cmd::Drain(d) => {
+                assert_eq!(d.interval, 30_000);
+                assert_eq!(d.min_age, 5 * 60_000);
+                assert_eq!(d.reconcile_every, 0, "bare 0 disables the sweep");
+                assert_eq!(d.reconcile_depth, 72 * 3_600_000);
+                assert_eq!(
+                    d.metrics_addr,
+                    Some("127.0.0.1:9184".parse::<SocketAddr>().unwrap())
+                );
+            }
+            other => panic!("expected drain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drain_follow_flags_require_follow() {
+        // `requires` is sound here: `follow` is not an ArgGroup member (cf.
+        // the RestoreArgs::raw caveat).
+        for extra in [
+            &["--interval", "30s"][..],
+            &["--min-age", "5m"][..],
+            &["--reconcile-every", "1h"][..],
+            &["--reconcile-depth", "72h"][..],
+            &["--metrics-addr", "127.0.0.1:9184"][..],
+        ] {
+            let argv: Vec<&str> = ["s4logs", "drain", "--log-group", "/g"]
+                .iter()
+                .copied()
+                .chain(extra.iter().copied())
+                .collect();
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "{extra:?} must require --follow"
+            );
         }
     }
 
