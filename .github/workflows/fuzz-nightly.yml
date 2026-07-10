@@ -55,19 +55,31 @@ jobs:
           if-no-files-found: ignore
 
   bolero-coverage-guided:
-    name: bolero coverage-guided (libfuzzer, ${{ matrix.target }})
+    name: bolero coverage-guided (libfuzzer, ${{ matrix.crate }}/${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - ts_index_decode_bolero
-          - parse_data_key_bolero
-          - unsanitize_log_group_bolero
-          - log_record_from_jsonl_bolero
-          - decompress_frames_bolero
-          - chunk_roundtrip_bolero
+        include:
+          # s4logs-core — S3 から来る untrusted bytes を食う decoder 群
+          - { crate: s4logs-core, target: ts_index_decode_bolero }
+          - { crate: s4logs-core, target: parse_data_key_bolero }
+          - { crate: s4logs-core, target: unsanitize_log_group_bolero }
+          - { crate: s4logs-core, target: log_record_from_jsonl_bolero }
+          - { crate: s4logs-core, target: decompress_frames_bolero }
+          - { crate: s4logs-core, target: chunk_roundtrip_bolero }
+          # s4logs-gateway — HTTP / WAL / routing の untrusted 入力面
+          # (従来は evo farm のみ、2026-07-10 から nightly CI にも登録)
+          - { crate: s4logs-gateway, target: routing_toml_parse_bolero }
+          - { crate: s4logs-gateway, target: wal_entry_line_decode_bolero }
+          - { crate: s4logs-gateway, target: api_request_decode_bolero }
+          - { crate: s4logs-gateway, target: sigv4_verify_bolero }
+          - { crate: s4logs-gateway, target: keyring_toml_parse_bolero }
+          # s4-emf — untrusted EMF JSON parser (v1.1.1 で DoS 修正歴あり)
+          - { crate: s4-emf, target: emf_parse_bolero }
+          - { crate: s4-emf, target: emf_parse_structured_bolero }
+          - { crate: s4-emf, target: emf_builder_parse_roundtrip_bolero }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
@@ -79,15 +91,15 @@ jobs:
           cargo bolero test --engine libfuzzer --profile release "${{ matrix.target }}" -- \
             -max_total_time=$(( ${{ github.event.inputs.bolero_minutes || '30' }} * 60 )) \
             || echo "fuzz target found a crash, see corpus artifact"
-        working-directory: crates/s4logs-core
+        working-directory: crates/${{ matrix.crate }}
       - name: Upload corpus + crash artifact
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: bolero-corpus-${{ matrix.target }}-${{ github.run_id }}
           path: |
-            crates/s4logs-core/tests/__fuzz__/${{ matrix.target }}/corpus/**
-            crates/s4logs-core/tests/__fuzz__/${{ matrix.target }}/crashes/**
+            crates/${{ matrix.crate }}/tests/__fuzz__/${{ matrix.target }}/corpus/**
+            crates/${{ matrix.crate }}/tests/__fuzz__/${{ matrix.target }}/crashes/**
           if-no-files-found: ignore
 
   open-issue-on-failure:
