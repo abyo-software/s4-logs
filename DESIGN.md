@@ -287,3 +287,55 @@ v1.0 以降、以下の **on-disk フォーマットは 1.x 系列で凍結**す
 decode → records) と、旧バイト列を直接 decode する golden/legacy テスト
 (manifest legacy decode、S4LT v1 decode 等) で担保する。1.x の間、これらの
 golden 入力は変更しない。
+
+## 15. Wave 6 amendments — `drain --follow` 常駐アーカイバ (2026-07-10 追記)
+
+Mode A を cron 前提から常駐デーモンへ。**on-disk format 変更なし** (§14 凍結対象に
+一切触れない — follow の内部状態は in-memory のみ、S3 には既存の
+data/index/manifest しか書かない)。
+
+### 15.1 セマンティクス
+
+- 新モジュール `s4logs-drain::follow`。`FollowJob` は tick ループ:
+  1. **tick** (`--interval`、default 5m): group discovery (glob/--all を毎 tick
+     再評価 — 新規 group を自動追従) → 各 group について `DrainJob` を
+     `from_ms = HWM(group) (初回 None = creation time)`,
+     `to_ms = now - min_age` の明示範囲で実行。
+  2. **HWM (high-water mark)**: group 名 → 前回 tick の `to_ms`。in-memory の
+     最適化にすぎず、正しさは manifest-skip 冪等性が担保 (restart 時は full
+     sweep 1 回で回復)。`now - min_age <= HWM` の group は tick skip
+     (クロック逆行対策で HWM は単調)。
+  3. **reconcile sweep** (`--reconcile-every`、default 24h、0 = off): 周期到達
+     tick の後に `ReconcileJob` を `[now - reconcile_depth, now - min_age)`
+     (`--reconcile-depth` default 48h) で実行。**time-based で stateless** —
+     per-window の実施記録を持たない (クリーンな reconcile は manifest を
+     書き換えない = 実施済みか判別不能のため)。restart を跨いでも自己修復する
+     設計として per-window one-shot でなく sweep を採る。
+- `--min-age` (default 1h) は既存 `now_cutoff_ms` と同一軸。一括 drain の
+  default 15m より保守的なのは、常駐では「遅延インデックス (実測 3–5.5 min)
+  + agent 遅配」への恒常防御が目的のため。
+- **retention**: `--apply-retention` 指定時のみ、成功 tick 後に既存の
+  fail-closed gate (`plan_retention` → `enforce_retention`) を実行。
+- **shutdown**: SIGTERM / ctrl-c で in-flight tick を **abort してよい**。
+  manifest は window 完了時にのみ書かれ、data object 名は決定的なので、
+  中断された window は次 tick で安全に再 drain される (重複も欠損もない)。
+  「現在 window を完走してから exit」はしない (シンプルさ優先、正しさは
+  冪等性が既に担保)。
+- **失敗方針**: group 失敗は log + counter で継続 (drain_groups と同じ)。
+  tick 全体の失敗でも daemon は次 tick へ (fatal は起動時 config error のみ)。
+
+### 15.2 CLI / observability
+
+- `s4logs drain --follow` 新 flag 群: `--interval` / `--min-age` /
+  `--reconcile-every` / `--reconcile-depth` / `--metrics-addr <ip:port>`
+  (optional)。`--follow` は `--from` / `--to` / `--dry-run` / `--reconcile`
+  と conflict (follow が range と reconcile を所有する)。
+- `--metrics-addr` 指定時は `s4-observability::health_router` を serve:
+  `/ready` = 初回成功 tick まで 503、以後は直近 tick 成功状態。metrics:
+  `s4logs_follow_ticks_total{result=ok|error}`,
+  `s4logs_follow_reconcile_sweeps_total{result}`,
+  `s4logs_follow_last_success_unix` (gauge)。records/bytes 系は既存
+  DrainReport の集計を tick log に出す (metric 名は実装詳細、§14 凍結対象外)。
+- 時刻は `FollowJob` が clock 注入 (`now_ms: Fn() -> i64`) で所有し、
+  DrainJob へは常に明示 `from/to` を渡す (unit test は MockCw + 仮想時計)。
+- `contrib/systemd/` に service unit example を同梱 (Restart=on-failure)。

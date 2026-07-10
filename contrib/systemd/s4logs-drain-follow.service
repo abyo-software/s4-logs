@@ -1,0 +1,58 @@
+# s4logs drain --follow — resident CloudWatch → S3 archiver (Mode A daemon).
+#
+# EXAMPLE unit. Copy to /etc/systemd/system/s4logs-drain-follow.service,
+# replace every <PLACEHOLDER>, then:
+#
+#   systemctl daemon-reload
+#   systemctl enable --now s4logs-drain-follow
+#
+# The daemon keeps no local state: the per-group high-water mark is
+# in-memory only and all durable state lives in the S3 manifests, so a
+# restart is always safe — the first tick after a restart re-walks each
+# group from its creation time and skips already-archived windows via
+# their manifests (one S3 GET per window; a burst on old, large groups).
+
+[Unit]
+Description=S4 Logs continuous archiver (s4logs drain --follow)
+Documentation=https://github.com/abyo-software/s4-logs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# DynamicUser: the archiver needs no local files or persistent identity, so
+# a transient unprivileged user is the safest default. Switch to a static
+# `User=` (and drop DynamicUser) if you point AWS_SHARED_CREDENTIALS_FILE at
+# a credentials file the service must be able to read.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+# AWS region + credentials. On EC2, prefer an instance profile (IAM role)
+# and keep only AWS_REGION; static keys are the fallback for elsewhere.
+Environment=AWS_REGION=<REGION>
+#Environment=AWS_ACCESS_KEY_ID=<ACCESS_KEY_ID>
+#Environment=AWS_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
+
+# --all archives every log group in the account; replace with
+# --log-group "/aws/lambda/*" (glob) or an exact name to narrow the scope.
+# The values below are the defaults, spelled out so operators see the knobs.
+ExecStart=/usr/local/bin/s4logs drain --follow \
+    --all \
+    --bucket <BUCKET> \
+    --account <ACCOUNT_ID> \
+    --interval 5m \
+    --min-age 1h \
+    --reconcile-every 24h \
+    --reconcile-depth 48h \
+    --metrics-addr 127.0.0.1:9184
+
+# SIGTERM (systemctl stop) aborts any in-flight tick — safe by design:
+# manifests are written only when a window completes, so an interrupted
+# window is re-drained on the next start with no duplicates or gaps.
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

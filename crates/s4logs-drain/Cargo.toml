@@ -21,6 +21,10 @@ futures.workspace = true
 # `--log-group` glob discovery (DESIGN.md §11.4) — same engine/defaults as
 # the gateway routing globs.
 globset.workspace = true
+# Follow mode (DESIGN.md §15) records tick/sweep counters + the last-success
+# gauge through the facade; no-ops unless the host process installs a
+# recorder (the CLI does so only for `--metrics-addr`).
+metrics.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -37,4 +41,5 @@ aws-smithy-mocks = "0.2"
 # `test-util` unlocks the dummy-credential config `mock_client!` needs.
 aws-sdk-cloudwatchlogs = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `test-util` for the paused-clock follow-loop tests (virtual tick timing).
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

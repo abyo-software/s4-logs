@@ -39,6 +39,9 @@ pub(crate) struct MockCw {
     /// injection for multi-group drains).
     pub fail_filter_groups: HashSet<String>,
     pub filter_calls: Arc<AtomicU32>,
+    /// `(log_group, start_ms, end_ms_exclusive)` per `filter_log_events`
+    /// call (recorded before failure injection — attempts count too).
+    pub filter_ranges: Mutex<Vec<(String, i64, i64)>>,
     /// `(log_group, retention_days)` per `put_retention_policy` call.
     pub retention_calls: Mutex<Vec<(String, i32)>>,
     /// Fallback `describe_log_group` answer when the name is not in
@@ -67,6 +70,7 @@ impl Default for MockCw {
             throttle_remaining: Arc::new(AtomicU32::new(0)),
             fail_filter_groups: HashSet::new(),
             filter_calls: Arc::new(AtomicU32::new(0)),
+            filter_ranges: Mutex::new(Vec::new()),
             retention_calls: Mutex::new(Vec::new()),
             info: LogGroupInfo {
                 retention_days: None,
@@ -93,6 +97,10 @@ impl CwSource for MockCw {
         streams: Option<&[String]>,
     ) -> Result<CwEventPage, CwError> {
         self.filter_calls.fetch_add(1, Ordering::SeqCst);
+        self.filter_ranges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((log_group.to_owned(), start_ms, end_ms_exclusive));
         if self.fail_filter_groups.contains(log_group) {
             return Err(CwError::Api {
                 op: "FilterLogEvents",

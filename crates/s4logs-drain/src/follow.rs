@@ -1,0 +1,1340 @@
+//! Follow mode — resident continuous archiver (DESIGN.md §15, wave 6).
+//!
+//! [`FollowJob`] turns Mode A from a cron-style one-shot into a daemon: a
+//! tick loop that re-discovers log groups (glob/`--all` re-evaluated every
+//! tick, so new groups are picked up automatically) and drains each group's
+//! newly *completed* windows with an explicit `[from, to)` range computed
+//! here — the inner [`DrainJob`]/[`ReconcileJob`] never fall back to their
+//! own wall-clock defaults. Time is injected (`now_ms`) so unit tests drive
+//! a virtual clock through ticks.
+//!
+//! # High-water mark (HWM)
+//!
+//! Per group, follow remembers the previous tick's `to_ms` and drains
+//! `[HWM, now - min_age)` next. The HWM is **in-memory only** — it is an
+//! optimization, not a correctness mechanism: correctness rests on manifest
+//! idempotency. On restart the map is empty, so the first tick re-walks each
+//! group from its creation time; every already-archived window costs one
+//! manifest GET and is skipped without paging CloudWatch (cheap, but for
+//! old, large groups it is a burst of S3 GETs — an honest restart cost).
+//! The HWM is monotonic: if `now - min_age <= HWM` (clock regression, or an
+//! interval shorter than the window), the group is skipped for the tick.
+//!
+//! # Reconcile sweep
+//!
+//! Every `reconcile_every` (0 = off), the tick additionally runs a
+//! [`ReconcileJob`] over `[now - reconcile_depth, now - min_age)` per group
+//! (clamped to the group's creation time). The sweep is **time-based and
+//! stateless** — there is no per-window "already reconciled" record, because
+//! a clean reconcile leaves the manifest byte-identical and is therefore
+//! indistinguishable from "never checked". A sweep re-pages full windows
+//! through FilterLogEvents, so a sweep over `reconcile_depth` costs roughly
+//! as much CloudWatch time as draining that depth (see [`crate::reconcile`]
+//! cost honesty); a failed sweep is retried one full period later, not on
+//! the next tick. The first sweep fires one full period after start, not at
+//! t = 0 (the start-up drain already covers the recent past).
+//!
+//! # Failure policy & shutdown
+//!
+//! Group failures are logged + counted and never stop the remaining groups;
+//! whole-tick failures (e.g. discovery) never stop the daemon. The only
+//! fatal errors are start-up option errors ([`FollowOptions::validate`]).
+//! On shutdown the in-flight tick is **aborted**, deliberately: manifests
+//! are written only when a window completes and data object names are
+//! deterministic, so an interrupted window is safely re-drained on the next
+//! start — no duplicates, no gaps (DESIGN.md §15.1).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use s4logs_core::sink::ChunkSink;
+
+use crate::cw::CwSource;
+use crate::discover::{GroupSelector, discover_log_groups};
+use crate::job::{DrainError, DrainJob, DrainOptions};
+use crate::manifest::ManifestStore;
+use crate::reconcile::{ChunkReader, ReconcileJob};
+use crate::retention::RetentionRequest;
+
+/// Everything `s4logs drain --follow` configures (DESIGN.md §15.2).
+#[derive(Debug, Clone)]
+pub struct FollowOptions {
+    /// Per-group [`DrainOptions`] template. `log_group`, `from_ms` and
+    /// `to_ms` are owned by follow and overwritten every tick; they must be
+    /// left empty/`None` here ([`FollowOptions::validate`]). `dry_run` is
+    /// rejected — follow exists to write.
+    pub template: DrainOptions,
+    /// Which groups to archive; re-evaluated every tick.
+    pub selector: GroupSelector,
+    /// Tick period. Default 5 min.
+    pub interval_ms: i64,
+    /// Only archive events older than this (`to = now - min_age`). More
+    /// conservative than the one-shot default 15 min because a daemon needs
+    /// a *standing* defense against CloudWatch's ingestion lag (measured
+    /// 3–5.5 min) plus agent delivery delay. Default 1 h.
+    pub min_age_ms: i64,
+    /// Reconcile sweep period; 0 disables the sweep. Default 24 h.
+    pub reconcile_every_ms: i64,
+    /// How far back each sweep re-pages. Default 48 h.
+    pub reconcile_depth_ms: i64,
+    /// CloudWatch retention (days) to enforce after successful ticks.
+    /// Follow only runs the gate when [`Self::apply_retention`] is set —
+    /// a report-only gate every 5 minutes would just be log spam.
+    pub retention_days: Option<i32>,
+    /// Actually call `PutRetentionPolicy` when coverage is proven
+    /// (fail-closed, same gate as the one-shot drain).
+    pub apply_retention: bool,
+}
+
+impl FollowOptions {
+    /// DESIGN.md §15 defaults: 5 min ticks, 1 h min-age, 24 h sweep period
+    /// over a 48 h depth, no retention enforcement.
+    pub fn new(template: DrainOptions, selector: GroupSelector) -> Self {
+        Self {
+            template,
+            selector,
+            interval_ms: 5 * 60_000,
+            min_age_ms: 3_600_000,
+            reconcile_every_ms: 24 * 3_600_000,
+            reconcile_depth_ms: 48 * 3_600_000,
+            retention_days: None,
+            apply_retention: false,
+        }
+    }
+
+    /// Start-up validation — the only *fatal* error class in follow mode.
+    pub fn validate(&self) -> Result<(), DrainError> {
+        if self.interval_ms <= 0 {
+            return Err(DrainError::BadOptions(format!(
+                "--interval must be > 0, got {} ms",
+                self.interval_ms
+            )));
+        }
+        if self.min_age_ms < 0 {
+            return Err(DrainError::BadOptions(format!(
+                "--min-age must be >= 0, got {} ms",
+                self.min_age_ms
+            )));
+        }
+        if self.template.dry_run {
+            return Err(DrainError::BadOptions(
+                "follow mode cannot dry-run (--follow conflicts with --dry-run)".into(),
+            ));
+        }
+        if self.template.from_ms.is_some() || self.template.to_ms.is_some() {
+            return Err(DrainError::BadOptions(
+                "follow owns the drain range; the DrainOptions template must leave \
+                 from_ms/to_ms unset"
+                    .into(),
+            ));
+        }
+        if self.reconcile_every_ms < 0 {
+            return Err(DrainError::BadOptions(format!(
+                "--reconcile-every must be >= 0 (0 = off), got {} ms",
+                self.reconcile_every_ms
+            )));
+        }
+        if self.reconcile_every_ms > 0 && self.reconcile_depth_ms <= self.min_age_ms {
+            return Err(DrainError::BadOptions(format!(
+                "--reconcile-depth ({} ms) must exceed --min-age ({} ms), or every \
+                 sweep range [now - depth, now - min_age) is empty",
+                self.reconcile_depth_ms, self.min_age_ms
+            )));
+        }
+        if self.apply_retention && self.retention_days.is_none() {
+            return Err(DrainError::BadOptions(
+                "apply_retention requires retention_days".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Shared readiness handle for `--metrics-addr`'s `/ready`: `false` until
+/// the first successful tick, then it tracks the most recent tick's outcome
+/// (DESIGN.md §15.2). Cheap to clone; the CLI wraps it in a
+/// `ReadinessProbe`.
+#[derive(Debug, Clone, Default)]
+pub struct FollowStatus {
+    last_tick_ok: Arc<AtomicBool>,
+}
+
+impl FollowStatus {
+    pub fn is_ready(&self) -> bool {
+        self.last_tick_ok.load(Ordering::SeqCst)
+    }
+
+    fn set(&self, ok: bool) {
+        self.last_tick_ok.store(ok, Ordering::SeqCst);
+    }
+}
+
+/// Lifetime totals returned when the follow loop exits (shutdown). Ticks
+/// aborted mid-flight by shutdown are not counted anywhere — their windows
+/// simply have no manifest yet and are re-drained on the next start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FollowSummary {
+    pub ticks_ok: u64,
+    pub ticks_failed: u64,
+    /// Per-group drain outcomes summed over all ticks.
+    pub group_drains_ok: u64,
+    pub group_drains_failed: u64,
+    /// Group-ticks skipped because no new complete range existed
+    /// (`now - min_age <= HWM`, clock regression included).
+    pub groups_skipped: u64,
+    pub sweeps_ok: u64,
+    pub sweeps_failed: u64,
+    pub retention_failures: u64,
+    pub records: u64,
+    pub raw_bytes: u64,
+    pub compressed_bytes: u64,
+    pub objects_written: u64,
+}
+
+impl FollowSummary {
+    fn absorb(&mut self, rep: &TickReport) {
+        if rep.ok() {
+            self.ticks_ok += 1;
+        } else {
+            self.ticks_failed += 1;
+        }
+        self.group_drains_ok += rep.groups_ok;
+        self.group_drains_failed += rep.groups_failed;
+        self.groups_skipped += rep.groups_skipped;
+        self.retention_failures += rep.retention_failed;
+        self.records += rep.records;
+        self.raw_bytes += rep.raw_bytes;
+        self.compressed_bytes += rep.compressed_bytes;
+        self.objects_written += rep.objects_written;
+        if let Some(sweep) = &rep.sweep {
+            if sweep.groups_failed == 0 {
+                self.sweeps_ok += 1;
+            } else {
+                self.sweeps_failed += 1;
+            }
+        }
+    }
+}
+
+/// One reconcile sweep's outcome (kept on the tick that ran it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SweepOutcome {
+    /// The `[from, to)` range handed to every group's [`ReconcileJob`]
+    /// (before the per-group creation-time clamp).
+    from_ms: i64,
+    to_ms: i64,
+    groups_ok: u64,
+    groups_failed: u64,
+    windows_reconciled: u64,
+    windows_drained: u64,
+    appended: u64,
+}
+
+/// One tick's outcome (internal; aggregated into [`FollowSummary`]).
+#[derive(Debug, Clone, Default)]
+struct TickReport {
+    now_ms: i64,
+    discovery_failed: bool,
+    groups_ok: u64,
+    groups_failed: u64,
+    groups_skipped: u64,
+    windows_processed: u64,
+    windows_skipped: u64,
+    records: u64,
+    raw_bytes: u64,
+    compressed_bytes: u64,
+    objects_written: u64,
+    retention_failed: u64,
+    sweep: Option<SweepOutcome>,
+}
+
+impl TickReport {
+    /// Tick verdict for readiness + the `s4logs_follow_ticks_total` metric.
+    /// Sweep failures are tracked separately
+    /// (`s4logs_follow_reconcile_sweeps_total`) and do not flip the tick.
+    fn ok(&self) -> bool {
+        !self.discovery_failed && self.groups_failed == 0 && self.retention_failed == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure range/schedule math (unit-tested directly)
+// ---------------------------------------------------------------------------
+
+/// The drain range for one group this tick, or `None` to skip the group.
+/// First tick (`hwm = None`) starts at the group's creation time; later
+/// ticks resume at the previous `to_ms`. Skips whenever `to_ms <= from` —
+/// which is exactly the monotonic-HWM clock-regression guard.
+fn drain_range(hwm: Option<i64>, creation_time_ms: i64, to_ms: i64) -> Option<(i64, i64)> {
+    let from = match hwm {
+        Some(h) => h,
+        None => creation_time_ms.max(0),
+    };
+    (to_ms > from).then_some((from, to_ms))
+}
+
+/// Whether a reconcile sweep is due. `every_ms = 0` disables sweeps; the
+/// first sweep fires one full period after `last_sweep_ms` (initialized to
+/// the first tick), never at t = 0.
+fn sweep_due(last_sweep_ms: i64, now_ms: i64, every_ms: i64) -> bool {
+    every_ms > 0 && now_ms.saturating_sub(last_sweep_ms) >= every_ms
+}
+
+/// The sweep range `[now - depth, now - min_age)`, clamped at epoch 0;
+/// `None` when empty.
+fn sweep_range(now_ms: i64, depth_ms: i64, min_age_ms: i64) -> Option<(i64, i64)> {
+    let from = now_ms.saturating_sub(depth_ms).max(0);
+    let to = now_ms.saturating_sub(min_age_ms);
+    (to > from).then_some((from, to))
+}
+
+/// Per-group sweep range: the base range clamped to the group's creation
+/// time (windows before creation cannot hold events; reconciling them would
+/// only PUT useless empty manifests). `None` when the group is younger than
+/// the whole sweep window.
+fn group_sweep_range(from_ms: i64, to_ms: i64, creation_time_ms: i64) -> Option<(i64, i64)> {
+    let from = from_ms.max(creation_time_ms.max(0));
+    (to_ms > from).then_some((from, to_ms))
+}
+
+// ---------------------------------------------------------------------------
+// Job
+// ---------------------------------------------------------------------------
+
+/// Resident continuous archiver (see module docs). Owns the clock and the
+/// per-group HWM map; every inner job receives an explicit `[from, to)`.
+pub struct FollowJob {
+    cw: Arc<dyn CwSource>,
+    sink: Arc<dyn ChunkSink>,
+    manifests: Arc<dyn ManifestStore>,
+    reader: Arc<dyn ChunkReader>,
+    opts: FollowOptions,
+    now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    status: FollowStatus,
+    /// group name → previous tick's `to_ms` (in-memory; see module docs).
+    hwm: HashMap<String, i64>,
+    /// Baseline for [`sweep_due`]; set on the first tick.
+    last_sweep_ms: Option<i64>,
+}
+
+impl FollowJob {
+    pub fn new(
+        cw: Arc<dyn CwSource>,
+        sink: Arc<dyn ChunkSink>,
+        manifests: Arc<dyn ManifestStore>,
+        reader: Arc<dyn ChunkReader>,
+        opts: FollowOptions,
+    ) -> Self {
+        Self {
+            cw,
+            sink,
+            manifests,
+            reader,
+            opts,
+            now_ms: Arc::new(wall_clock_ms),
+            status: FollowStatus::default(),
+            hwm: HashMap::new(),
+            last_sweep_ms: None,
+        }
+    }
+
+    /// Replace the wall clock (tests drive a virtual clock through ticks).
+    #[must_use]
+    pub fn with_clock(mut self, now_ms: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.now_ms = Arc::new(now_ms);
+        self
+    }
+
+    /// Readiness handle for `/ready` (grab before [`FollowJob::run`]
+    /// consumes the job).
+    pub fn status(&self) -> FollowStatus {
+        self.status.clone()
+    }
+
+    pub fn options(&self) -> &FollowOptions {
+        &self.opts
+    }
+
+    /// Tick until `shutdown` resolves. An in-flight tick is aborted on
+    /// shutdown — safe by manifest idempotency (module docs). The only
+    /// error is start-up validation; everything after that is logged,
+    /// counted and survived.
+    pub async fn run(
+        mut self,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<FollowSummary, DrainError> {
+        self.opts.validate()?;
+        let interval = Duration::from_millis(self.opts.interval_ms.max(1) as u64);
+        tracing::info!(
+            selector = %self.opts.selector.describe(),
+            interval_ms = self.opts.interval_ms,
+            min_age_ms = self.opts.min_age_ms,
+            reconcile_every_ms = self.opts.reconcile_every_ms,
+            reconcile_depth_ms = self.opts.reconcile_depth_ms,
+            "follow starting"
+        );
+        let mut summary = FollowSummary::default();
+        tokio::pin!(shutdown);
+        loop {
+            let tick = tokio::select! {
+                () = &mut shutdown => None,
+                rep = self.tick() => Some(rep),
+            };
+            let Some(rep) = tick else {
+                tracing::info!(
+                    "follow: shutdown — aborting any in-flight tick (safe: manifests \
+                     are idempotent; interrupted windows re-drain next start)"
+                );
+                break;
+            };
+            summary.absorb(&rep);
+            tokio::select! {
+                () = &mut shutdown => {
+                    tracing::info!("follow: shutdown");
+                    break;
+                }
+                () = tokio::time::sleep(interval) => {}
+            }
+        }
+        tracing::info!(
+            ticks_ok = summary.ticks_ok,
+            ticks_failed = summary.ticks_failed,
+            records = summary.records,
+            objects_written = summary.objects_written,
+            "follow stopped"
+        );
+        Ok(summary)
+    }
+
+    /// One tick: discovery → per-group drain → optional retention gate →
+    /// optional reconcile sweep. Never fails; failures are counted in the
+    /// report and logged with structured fields.
+    async fn tick(&mut self) -> TickReport {
+        let now = (self.now_ms)();
+        let mut rep = TickReport {
+            now_ms: now,
+            ..TickReport::default()
+        };
+        // First tick fixes the sweep baseline: the first sweep fires one
+        // full period from now, not at t = 0.
+        let last_sweep = *self.last_sweep_ms.get_or_insert(now);
+
+        let groups = match discover_log_groups(&*self.cw, &self.opts.selector).await {
+            Ok(groups) => groups,
+            Err(err) => {
+                tracing::error!(
+                    selector = %self.opts.selector.describe(),
+                    error = %err,
+                    "follow: group discovery failed; retrying next tick"
+                );
+                rep.discovery_failed = true;
+                self.finish_tick(&rep);
+                return rep;
+            }
+        };
+        if groups.is_empty() {
+            // Not fatal in a daemon: matching groups may be created later.
+            tracing::warn!(
+                selector = %self.opts.selector.describe(),
+                "follow: no log groups match; nothing to drain this tick"
+            );
+        }
+        let to_ms = now.saturating_sub(self.opts.min_age_ms);
+
+        // Groups run sequentially: a daemon smooths work over ticks, and
+        // per-window concurrency (template.concurrency) still applies.
+        let mut succeeded: Vec<&(String, crate::cw::LogGroupInfo)> = Vec::new();
+        for entry in &groups {
+            let (name, info) = entry;
+            let Some((from, to)) =
+                drain_range(self.hwm.get(name).copied(), info.creation_time_ms, to_ms)
+            else {
+                tracing::debug!(
+                    log_group = %name,
+                    hwm_ms = self.hwm.get(name).copied(),
+                    to_ms,
+                    "follow: no new complete range for group; skipping this tick"
+                );
+                rep.groups_skipped += 1;
+                continue;
+            };
+            let mut opts = self.opts.template.clone();
+            opts.log_group = name.clone();
+            opts.from_ms = Some(from);
+            opts.to_ms = Some(to);
+            let job = DrainJob::new(
+                self.cw.clone(),
+                self.sink.clone(),
+                self.manifests.clone(),
+                opts,
+            );
+            match job.run().await {
+                Ok(report) => {
+                    // Monotonic by construction: drain_range required to > HWM.
+                    self.hwm.insert(name.clone(), to);
+                    rep.groups_ok += 1;
+                    rep.windows_processed += report.windows_processed;
+                    rep.windows_skipped += report.windows_skipped;
+                    rep.records += report.records;
+                    rep.raw_bytes += report.raw_bytes;
+                    rep.compressed_bytes += report.compressed_bytes;
+                    rep.objects_written += report.objects_written;
+                    succeeded.push(entry);
+                }
+                Err(err) => {
+                    // HWM not advanced: the same range is retried next tick.
+                    rep.groups_failed += 1;
+                    tracing::error!(
+                        log_group = %name,
+                        error = %err,
+                        from_ms = from,
+                        to_ms = to,
+                        "follow: group drain failed; continuing with remaining groups"
+                    );
+                }
+            }
+        }
+
+        // Retention gate (DESIGN.md §15.1): only with --apply-retention, and
+        // only for groups whose drain succeeded this tick. Fail-closed as
+        // ever — a coverage gap changes nothing and is only logged.
+        if self.opts.apply_retention
+            && let Some(days) = self.opts.retention_days
+        {
+            for (name, info) in succeeded.iter().copied() {
+                let req = RetentionRequest {
+                    account: self.opts.template.account.clone(),
+                    log_group: name.clone(),
+                    retention_days: days,
+                    coverage_from_ms: info.creation_time_ms,
+                    now_ms: now,
+                    window_ms: self.opts.template.window_ms,
+                };
+                match crate::retention::enforce_retention(
+                    &*self.cw,
+                    &*self.manifests,
+                    self.sink.key_prefix(),
+                    &req,
+                    true,
+                )
+                .await
+                {
+                    Ok(plan) if plan.applied => {
+                        tracing::info!(log_group = %name, retention_days = days,
+                            "follow: retention policy applied");
+                    }
+                    Ok(plan) if !plan.allowed() => {
+                        tracing::warn!(
+                            log_group = %name,
+                            missing_windows = plan.missing_windows.len(),
+                            "follow: retention gate refused (coverage gap, fail-closed)"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        rep.retention_failed += 1;
+                        tracing::error!(log_group = %name, error = %err,
+                            "follow: retention gate errored; continuing");
+                    }
+                }
+            }
+        }
+
+        // Reconcile sweep (DESIGN.md §15.1 item 3).
+        if sweep_due(last_sweep, now, self.opts.reconcile_every_ms) {
+            // Re-arm regardless of outcome: a persistently failing sweep
+            // must not turn every subsequent tick into a full re-page.
+            self.last_sweep_ms = Some(now);
+            if let Some((from, to)) =
+                sweep_range(now, self.opts.reconcile_depth_ms, self.opts.min_age_ms)
+            {
+                rep.sweep = Some(self.run_sweep(&groups, from, to).await);
+            }
+        }
+
+        self.finish_tick(&rep);
+        rep
+    }
+
+    /// The reconcile sweep body: one [`ReconcileJob`] per group over
+    /// `[from, to)` clamped to the group's creation time.
+    async fn run_sweep(
+        &self,
+        groups: &[(String, crate::cw::LogGroupInfo)],
+        from_ms: i64,
+        to_ms: i64,
+    ) -> SweepOutcome {
+        tracing::info!(
+            from_ms,
+            to_ms,
+            groups = groups.len(),
+            "follow: reconcile sweep starting"
+        );
+        let mut sweep = SweepOutcome {
+            from_ms,
+            to_ms,
+            groups_ok: 0,
+            groups_failed: 0,
+            windows_reconciled: 0,
+            windows_drained: 0,
+            appended: 0,
+        };
+        for (name, info) in groups {
+            let Some((from, to)) = group_sweep_range(from_ms, to_ms, info.creation_time_ms) else {
+                continue; // group younger than the sweep window
+            };
+            let mut opts = self.opts.template.clone();
+            opts.log_group = name.clone();
+            opts.from_ms = Some(from);
+            opts.to_ms = Some(to);
+            let job = ReconcileJob::new(
+                self.cw.clone(),
+                self.sink.clone(),
+                self.manifests.clone(),
+                self.reader.clone(),
+                opts,
+            );
+            match job.run().await {
+                Ok(report) => {
+                    sweep.groups_ok += 1;
+                    sweep.windows_reconciled += report.windows_reconciled;
+                    sweep.windows_drained += report.windows_drained;
+                    sweep.appended += report.appended;
+                    if report.appended > 0 {
+                        tracing::info!(
+                            log_group = %name,
+                            appended = report.appended,
+                            windows_repaired = report.windows_repaired,
+                            "follow: sweep repaired late-arriving events"
+                        );
+                    }
+                }
+                Err(err) => {
+                    sweep.groups_failed += 1;
+                    tracing::error!(
+                        log_group = %name,
+                        error = %err,
+                        from_ms = from,
+                        to_ms = to,
+                        "follow: sweep failed for group; continuing"
+                    );
+                }
+            }
+        }
+        let result = if sweep.groups_failed == 0 {
+            "ok"
+        } else {
+            "error"
+        };
+        metrics::counter!("s4logs_follow_reconcile_sweeps_total", "result" => result).increment(1);
+        tracing::info!(
+            from_ms,
+            to_ms,
+            groups_ok = sweep.groups_ok,
+            groups_failed = sweep.groups_failed,
+            appended = sweep.appended,
+            "follow: reconcile sweep finished"
+        );
+        sweep
+    }
+
+    /// Readiness + metrics + the per-tick structured log line.
+    fn finish_tick(&self, rep: &TickReport) {
+        let ok = rep.ok();
+        self.status.set(ok);
+        let result = if ok { "ok" } else { "error" };
+        metrics::counter!("s4logs_follow_ticks_total", "result" => result).increment(1);
+        if ok {
+            metrics::gauge!("s4logs_follow_last_success_unix").set((rep.now_ms / 1000) as f64);
+        }
+        tracing::info!(
+            ok,
+            groups_ok = rep.groups_ok,
+            groups_failed = rep.groups_failed,
+            groups_skipped = rep.groups_skipped,
+            windows_processed = rep.windows_processed,
+            records = rep.records,
+            raw_bytes = rep.raw_bytes,
+            compressed_bytes = rep.compressed_bytes,
+            objects_written = rep.objects_written,
+            "follow: tick finished"
+        );
+    }
+}
+
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::cw::{CwError, CwEventPage, CwSource, LogGroupInfo};
+    use crate::manifest::{
+        DRAIN_VERSION, MANIFEST_VERSION, Manifest, ManifestStore, MemoryManifestStore,
+    };
+    use crate::testutil::{MockCw, event};
+    use crate::window::HOUR_MS;
+    use async_trait::async_trait;
+    use s4logs_core::layout::manifest_key;
+    use s4logs_core::sink::MemorySink;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::SeqCst};
+
+    const DAY0: i64 = 1_717_545_600_000; // 2024-06-05T00:00:00Z
+    const ACCT: &str = "123456789012";
+
+    fn group(name: &str, creation_time_ms: i64) -> (String, LogGroupInfo) {
+        (
+            name.to_owned(),
+            LogGroupInfo {
+                retention_days: None,
+                stored_bytes: None,
+                creation_time_ms,
+            },
+        )
+    }
+
+    /// [`MockCw`] plus a mutable group listing (groups appearing between
+    /// ticks) and a listing-call counter (proves per-tick re-discovery).
+    struct TestCw {
+        inner: MockCw,
+        groups: Mutex<Vec<(String, LogGroupInfo)>>,
+        list_calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl CwSource for TestCw {
+        async fn filter_log_events(
+            &self,
+            log_group: &str,
+            start_ms: i64,
+            end_ms_exclusive: i64,
+            next_token: Option<&str>,
+            streams: Option<&[String]>,
+        ) -> Result<CwEventPage, CwError> {
+            self.inner
+                .filter_log_events(log_group, start_ms, end_ms_exclusive, next_token, streams)
+                .await
+        }
+
+        async fn describe_log_group(&self, log_group: &str) -> Result<LogGroupInfo, CwError> {
+            // Clone out of the lock before any await (guards are not Send).
+            let found = self
+                .groups
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(n, _)| n == log_group)
+                .map(|(_, info)| info.clone());
+            match found {
+                Some(info) => Ok(info),
+                None => self.inner.describe_log_group(log_group).await,
+            }
+        }
+
+        async fn list_log_streams(
+            &self,
+            log_group: &str,
+            prefix_hint: Option<&str>,
+        ) -> Result<Vec<String>, CwError> {
+            self.inner.list_log_streams(log_group, prefix_hint).await
+        }
+
+        async fn list_log_groups(
+            &self,
+            prefix_hint: Option<&str>,
+        ) -> Result<Vec<(String, LogGroupInfo)>, CwError> {
+            self.list_calls.fetch_add(1, SeqCst);
+            Ok(self
+                .groups
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| prefix_hint.is_none_or(|p| n.starts_with(p)))
+                .cloned()
+                .collect())
+        }
+
+        async fn put_retention_policy(
+            &self,
+            log_group: &str,
+            retention_days: i32,
+        ) -> Result<(), CwError> {
+            self.inner
+                .put_retention_policy(log_group, retention_days)
+                .await
+        }
+    }
+
+    struct Fx {
+        cw: Arc<TestCw>,
+        sink: Arc<MemorySink>,
+        manifests: Arc<MemoryManifestStore>,
+        clock: Arc<AtomicI64>,
+    }
+
+    impl Fx {
+        fn new(start_ms: i64, inner: MockCw, groups: Vec<(String, LogGroupInfo)>) -> Self {
+            Self {
+                cw: Arc::new(TestCw {
+                    inner,
+                    groups: Mutex::new(groups),
+                    list_calls: AtomicU32::new(0),
+                }),
+                sink: Arc::new(MemorySink::new("s4logs")),
+                manifests: Arc::new(MemoryManifestStore::new()),
+                clock: Arc::new(AtomicI64::new(start_ms)),
+            }
+        }
+
+        fn job(&self, opts: FollowOptions) -> FollowJob {
+            let clock = self.clock.clone();
+            FollowJob::new(
+                self.cw.clone(),
+                self.sink.clone(),
+                self.manifests.clone(),
+                self.sink.clone(), // MemorySink doubles as ChunkReader
+                opts,
+            )
+            .with_clock(move || clock.load(SeqCst))
+        }
+
+        fn set_clock(&self, ms: i64) {
+            self.clock.store(ms, SeqCst);
+        }
+
+        fn add_group(&self, name: &str, creation_time_ms: i64) {
+            self.cw
+                .groups
+                .lock()
+                .unwrap()
+                .push(group(name, creation_time_ms));
+        }
+
+        fn filter_calls(&self) -> u32 {
+            self.cw.inner.filter_calls.load(SeqCst)
+        }
+    }
+
+    /// Deterministic test template: sequential windows, sweep off,
+    /// min-age 0 (tests choose their own tick clock).
+    fn follow_opts(selector: GroupSelector) -> FollowOptions {
+        let mut template = DrainOptions::new(ACCT, String::new());
+        template.concurrency = 1;
+        FollowOptions {
+            interval_ms: 60_000,
+            min_age_ms: 0,
+            reconcile_every_ms: 0,
+            ..FollowOptions::new(template, selector)
+        }
+    }
+
+    fn exact(name: &str) -> GroupSelector {
+        GroupSelector::parse(name).unwrap()
+    }
+
+    async fn manifest_exists(fx: &Fx, group: &str, start: i64, end: i64) -> bool {
+        fx.manifests
+            .exists(&manifest_key("s4logs", ACCT, group, start, end))
+            .await
+            .unwrap()
+    }
+
+    fn valid_manifest(group: &str, start_ms: i64, end_ms: i64) -> bytes::Bytes {
+        Manifest {
+            version: MANIFEST_VERSION,
+            account: ACCT.into(),
+            log_group: group.into(),
+            window_start_ms: start_ms,
+            window_end_ms: end_ms,
+            objects: Vec::new(),
+            record_count: 0,
+            completed_at_ms: 0,
+            drain_version: DRAIN_VERSION.into(),
+            reconciled_at_ms: None,
+            reconciled_added: None,
+        }
+        .to_json_bytes()
+        .unwrap()
+    }
+
+    // -- (a) HWM advance -----------------------------------------------------
+
+    #[tokio::test]
+    async fn two_ticks_advance_hwm_and_drain_only_new_windows() {
+        let mut inner = MockCw::default();
+        inner.events.push(event(DAY0 + 10 * 60_000, "w0"));
+        inner.events.push(event(DAY0 + HOUR_MS + 10 * 60_000, "w1"));
+        inner
+            .events
+            .push(event(DAY0 + 2 * HOUR_MS + 10 * 60_000, "w2"));
+        let fx = Fx::new(DAY0 + 2 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+        let mut job = fx.job(follow_opts(exact("/g/a")));
+
+        let t1 = job.tick().await;
+        assert!(t1.ok());
+        assert_eq!(t1.groups_ok, 1);
+        assert_eq!(t1.windows_processed, 2, "[0,1h) and [1h,2h)");
+        assert_eq!(t1.windows_skipped, 0);
+        assert_eq!(t1.records, 2);
+        assert_eq!(fx.filter_calls(), 2);
+        assert!(job.status().is_ready(), "ready after first successful tick");
+
+        fx.set_clock(DAY0 + 3 * HOUR_MS);
+        let t2 = job.tick().await;
+        assert_eq!(t2.groups_ok, 1);
+        assert_eq!(t2.windows_processed, 1, "only [2h,3h) is new");
+        assert_eq!(
+            t2.windows_skipped, 0,
+            "HWM must keep old windows out of the range entirely — \
+             manifest-skip is never even consulted for them"
+        );
+        assert_eq!(t2.records, 1);
+        assert_eq!(fx.filter_calls(), 3, "exactly one new window paged");
+        for k in 0..3 {
+            assert!(
+                manifest_exists(&fx, "/g/a", DAY0 + k * HOUR_MS, DAY0 + (k + 1) * HOUR_MS).await,
+                "window {k} manifest missing"
+            );
+        }
+    }
+
+    // -- (b) clock regression ------------------------------------------------
+
+    #[tokio::test]
+    async fn clock_regression_skips_group_and_hwm_stays_monotonic() {
+        let mut inner = MockCw::default();
+        inner.events.push(event(DAY0 + 10 * 60_000, "w0"));
+        inner
+            .events
+            .push(event(DAY0 + 2 * HOUR_MS + 10 * 60_000, "w2"));
+        let fx = Fx::new(DAY0 + 2 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+        let mut job = fx.job(follow_opts(exact("/g/a")));
+
+        let t1 = job.tick().await;
+        assert_eq!(t1.groups_ok, 1);
+        let calls_after_t1 = fx.filter_calls();
+
+        // Clock jumps backwards: now - min_age < HWM → group skipped, no CW.
+        fx.set_clock(DAY0 + HOUR_MS);
+        let t2 = job.tick().await;
+        assert!(t2.ok(), "a skipped group is not a failure");
+        assert_eq!(t2.groups_skipped, 1);
+        assert_eq!(t2.groups_ok, 0);
+        assert_eq!(fx.filter_calls(), calls_after_t1);
+
+        // Exactly at the HWM is also a skip (range would be empty).
+        fx.set_clock(DAY0 + 2 * HOUR_MS);
+        let t3 = job.tick().await;
+        assert_eq!(t3.groups_skipped, 1);
+        assert_eq!(fx.filter_calls(), calls_after_t1);
+
+        // Once the clock passes the HWM again, drains resume with no gap.
+        fx.set_clock(DAY0 + 3 * HOUR_MS);
+        let t4 = job.tick().await;
+        assert_eq!(t4.groups_ok, 1);
+        assert_eq!(t4.records, 1, "the [2h,3h) event archived after recovery");
+    }
+
+    // -- (c) group appearing between ticks ------------------------------------
+
+    #[tokio::test]
+    async fn group_appearing_later_is_drained_from_creation() {
+        let mut inner = MockCw::default();
+        inner
+            .group_events
+            .insert("/g/a".into(), vec![event(DAY0 + 10 * 60_000, "a event")]);
+        inner
+            .group_events
+            .insert("/g/b".into(), vec![event(DAY0 + 30 * 60_000, "b event")]);
+        let fx = Fx::new(DAY0 + 2 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+        let mut job = fx.job(follow_opts(GroupSelector::All));
+
+        let t1 = job.tick().await;
+        assert_eq!(t1.groups_ok, 1, "only /g/a exists on tick 1");
+        assert!(!manifest_exists(&fx, "/g/b", DAY0, DAY0 + HOUR_MS).await);
+
+        // /g/b (created at DAY0) shows up in discovery on tick 2.
+        fx.add_group("/g/b", DAY0);
+        fx.set_clock(DAY0 + 3 * HOUR_MS);
+        let t2 = job.tick().await;
+        assert_eq!(t2.groups_ok, 2);
+        // /g/a: 1 new window; /g/b: full [creation, to) = 3 windows.
+        assert_eq!(t2.windows_processed, 4);
+        assert_eq!(t2.records, 1, "b's event archived from creation");
+        assert!(manifest_exists(&fx, "/g/b", DAY0, DAY0 + HOUR_MS).await);
+        assert_eq!(
+            fx.cw.list_calls.load(SeqCst),
+            2,
+            "discovery must re-run every tick"
+        );
+    }
+
+    // -- (d) failure isolation -------------------------------------------------
+
+    #[tokio::test]
+    async fn group_failure_continues_counts_and_keeps_hwm() {
+        let mut inner = MockCw::default();
+        inner
+            .group_events
+            .insert("/g/a".into(), vec![event(DAY0 + 10 * 60_000, "a event")]);
+        inner.group_events.insert(
+            "/g/bad".into(),
+            vec![event(DAY0 + 10 * 60_000, "unreachable")],
+        );
+        inner.fail_filter_groups.insert("/g/bad".into());
+        let fx = Fx::new(
+            DAY0 + HOUR_MS,
+            inner,
+            vec![group("/g/a", DAY0), group("/g/bad", DAY0)],
+        );
+        let mut job = fx.job(follow_opts(GroupSelector::All));
+
+        let t1 = job.tick().await;
+        assert!(!t1.ok());
+        assert_eq!(t1.groups_ok, 1, "healthy group unaffected");
+        assert_eq!(t1.groups_failed, 1);
+        assert!(!job.status().is_ready(), "failed tick → not ready");
+        assert!(manifest_exists(&fx, "/g/a", DAY0, DAY0 + HOUR_MS).await);
+        assert!(!manifest_exists(&fx, "/g/bad", DAY0, DAY0 + HOUR_MS).await);
+
+        // Failed group's HWM did not advance: tick 2 retries from creation.
+        fx.set_clock(DAY0 + 2 * HOUR_MS);
+        let t2 = job.tick().await;
+        assert_eq!(t2.groups_failed, 1);
+        let ranges = fx.cw.inner.filter_ranges.lock().unwrap().clone();
+        let bad_starts: Vec<i64> = ranges
+            .iter()
+            .filter(|(g, _, _)| g == "/g/bad")
+            .map(|(_, s, _)| *s)
+            .collect();
+        assert_eq!(
+            bad_starts,
+            vec![DAY0, DAY0],
+            "failed group must retry from its creation-time range each tick"
+        );
+    }
+
+    // -- (e) reconcile sweep ----------------------------------------------------
+
+    #[tokio::test]
+    async fn reconcile_sweep_fires_after_period_over_the_right_range() {
+        let mut inner = MockCw::default();
+        // A late event in [3h,4h): that window already has a (pre-follow,
+        // empty) manifest, so only the sweep can repair it.
+        inner
+            .events
+            .push(event(DAY0 + 3 * HOUR_MS + 10 * 60_000, "late"));
+        let fx = Fx::new(DAY0 + 4 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+        fx.manifests
+            .put(
+                &manifest_key(
+                    "s4logs",
+                    ACCT,
+                    "/g/a",
+                    DAY0 + 3 * HOUR_MS,
+                    DAY0 + 4 * HOUR_MS,
+                ),
+                valid_manifest("/g/a", DAY0 + 3 * HOUR_MS, DAY0 + 4 * HOUR_MS),
+            )
+            .await
+            .unwrap();
+        let mut o = follow_opts(exact("/g/a"));
+        o.reconcile_every_ms = 2 * HOUR_MS;
+        o.reconcile_depth_ms = 3 * HOUR_MS;
+        let mut job = fx.job(o);
+
+        // t0: baseline only — no sweep at start.
+        let t1 = job.tick().await;
+        assert!(
+            t1.sweep.is_none(),
+            "first sweep is one full period in, not at t=0"
+        );
+        assert_eq!(
+            t1.windows_skipped, 1,
+            "[3h,4h) manifest-skipped by the drain"
+        );
+        assert_eq!(t1.records, 0, "the late event is invisible to the drain");
+
+        // +1h: period (2h) not yet elapsed.
+        fx.set_clock(DAY0 + 5 * HOUR_MS);
+        let t2 = job.tick().await;
+        assert!(t2.sweep.is_none());
+
+        // +2h: sweep due, over [now - depth, now - min_age) = [3h, 6h).
+        fx.set_clock(DAY0 + 6 * HOUR_MS);
+        let t3 = job.tick().await;
+        let sweep = t3.sweep.expect("sweep due after one full period");
+        assert_eq!(
+            (sweep.from_ms, sweep.to_ms),
+            (DAY0 + 3 * HOUR_MS, DAY0 + 6 * HOUR_MS),
+            "ReconcileJob must receive exactly [now - depth, now - min_age)"
+        );
+        assert_eq!(sweep.groups_ok, 1);
+        assert_eq!(sweep.windows_reconciled, 3, "[3,4) [4,5) [5,6) re-paged");
+        assert_eq!(sweep.appended, 1, "the late event is repaired");
+        let start = DAY0 + 3 * HOUR_MS;
+        assert!(
+            fx.sink
+                .keys()
+                .iter()
+                .any(|k| k.contains(&format!("/{start}-r01"))),
+            "repair object must use reconcile naming: {:?}",
+            fx.sink.keys()
+        );
+
+        // The period restarts from the sweep: not due again immediately.
+        fx.set_clock(DAY0 + 7 * HOUR_MS);
+        let t4 = job.tick().await;
+        assert!(t4.sweep.is_none(), "sweep period restarts after a sweep");
+    }
+
+    // -- (f) shutdown aborts an in-flight tick ----------------------------------
+
+    /// CwSource whose FilterLogEvents never resolves — parks a tick forever.
+    struct HangingCw {
+        groups: Vec<(String, LogGroupInfo)>,
+    }
+
+    #[async_trait]
+    impl CwSource for HangingCw {
+        async fn filter_log_events(
+            &self,
+            _log_group: &str,
+            _start_ms: i64,
+            _end_ms_exclusive: i64,
+            _next_token: Option<&str>,
+            _streams: Option<&[String]>,
+        ) -> Result<CwEventPage, CwError> {
+            std::future::pending().await
+        }
+
+        async fn describe_log_group(&self, log_group: &str) -> Result<LogGroupInfo, CwError> {
+            self.groups
+                .iter()
+                .find(|(n, _)| n == log_group)
+                .map(|(_, i)| i.clone())
+                .ok_or(CwError::GroupNotFound {
+                    log_group: log_group.to_owned(),
+                })
+        }
+
+        async fn list_log_streams(
+            &self,
+            _log_group: &str,
+            _prefix_hint: Option<&str>,
+        ) -> Result<Vec<String>, CwError> {
+            Ok(Vec::new())
+        }
+
+        async fn list_log_groups(
+            &self,
+            _prefix_hint: Option<&str>,
+        ) -> Result<Vec<(String, LogGroupInfo)>, CwError> {
+            Ok(self.groups.clone())
+        }
+
+        async fn put_retention_policy(
+            &self,
+            _log_group: &str,
+            _retention_days: i32,
+        ) -> Result<(), CwError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_aborts_in_flight_tick_promptly() {
+        let cw = Arc::new(HangingCw {
+            groups: vec![group("/g/a", DAY0)],
+        });
+        let sink = Arc::new(MemorySink::new("s4logs"));
+        let manifests = Arc::new(MemoryManifestStore::new());
+        let job = FollowJob::new(
+            cw,
+            sink.clone(),
+            manifests.clone(),
+            sink.clone(),
+            follow_opts(GroupSelector::All),
+        )
+        .with_clock(|| DAY0 + 2 * HOUR_MS);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(job.run(async move {
+            let _ = rx.await;
+        }));
+        // Let the tick start and park on the hanging FilterLogEvents call.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(()).unwrap();
+        let summary = tokio::time::timeout(Duration::from_secs(60), handle)
+            .await
+            .expect("follow must abort the in-flight tick on shutdown, not drain it")
+            .expect("join")
+            .expect("run");
+        assert_eq!(
+            summary.ticks_ok + summary.ticks_failed,
+            0,
+            "an aborted tick is not counted"
+        );
+        assert!(
+            manifests.is_empty(),
+            "no manifest may exist for the interrupted window"
+        );
+    }
+
+    // -- run loop scheduling ------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_ticks_on_the_interval_until_shutdown() {
+        let mut inner = MockCw::default();
+        inner.events.push(event(DAY0 + 10 * 60_000, "w0"));
+        inner.events.push(event(DAY0 + HOUR_MS + 10 * 60_000, "w1"));
+        let fx = Fx::new(DAY0 + 2 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+        let job = fx.job(follow_opts(exact("/g/a"))); // interval 60 s
+
+        // Ticks at t = 0 s, 60 s, 120 s; shutdown at 150 s (virtual time).
+        let summary = job
+            .run(tokio::time::sleep(Duration::from_millis(150_000)))
+            .await
+            .unwrap();
+        assert_eq!(summary.ticks_ok, 3);
+        assert_eq!(summary.ticks_failed, 0);
+        assert_eq!(summary.group_drains_ok, 1, "only tick 1 had new windows");
+        assert_eq!(summary.groups_skipped, 2, "static clock → later ticks skip");
+        assert_eq!(summary.records, 2);
+    }
+
+    // -- retention -------------------------------------------------------------
+
+    #[tokio::test]
+    async fn retention_gate_runs_after_successful_tick_only_with_apply() {
+        let mut inner = MockCw::default();
+        inner.events.push(event(DAY0 + 10 * 60_000, "e"));
+        // Group created recently → the 7-day cutoff predates creation →
+        // trivially allowed → applied.
+        let fx = Fx::new(DAY0 + 2 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+        let mut o = follow_opts(exact("/g/a"));
+        o.retention_days = Some(7);
+        o.apply_retention = true;
+        let mut job = fx.job(o);
+        let t1 = job.tick().await;
+        assert!(t1.ok());
+        assert_eq!(
+            fx.cw.inner.retention_calls.lock().unwrap().as_slice(),
+            &[("/g/a".to_owned(), 7)]
+        );
+
+        // Without --apply-retention the gate is skipped entirely in follow
+        // mode (a report-only pass every tick would be log spam).
+        let mut inner = MockCw::default();
+        inner.events.push(event(DAY0 + 10 * 60_000, "e"));
+        let fx = Fx::new(DAY0 + 2 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+        let mut o = follow_opts(exact("/g/a"));
+        o.retention_days = Some(7);
+        o.apply_retention = false;
+        let mut job = fx.job(o);
+        job.tick().await;
+        assert!(fx.cw.inner.retention_calls.lock().unwrap().is_empty());
+    }
+
+    // -- startup validation ------------------------------------------------------
+
+    #[tokio::test]
+    async fn bad_options_are_fatal_at_startup() {
+        let fx = Fx::new(DAY0, MockCw::default(), vec![group("/g/a", DAY0)]);
+
+        let mut o = follow_opts(exact("/g/a"));
+        o.interval_ms = 0;
+        let err = fx.job(o).run(std::future::pending()).await.unwrap_err();
+        assert!(matches!(err, DrainError::BadOptions(_)), "got {err:?}");
+
+        let mut o = follow_opts(exact("/g/a"));
+        o.template.dry_run = true;
+        assert!(matches!(o.validate(), Err(DrainError::BadOptions(_))));
+
+        let mut o = follow_opts(exact("/g/a"));
+        o.template.from_ms = Some(DAY0);
+        assert!(matches!(o.validate(), Err(DrainError::BadOptions(_))));
+
+        let mut o = follow_opts(exact("/g/a"));
+        o.reconcile_every_ms = HOUR_MS;
+        o.reconcile_depth_ms = 0; // <= min_age → every sweep empty
+        assert!(matches!(o.validate(), Err(DrainError::BadOptions(_))));
+
+        let mut o = follow_opts(exact("/g/a"));
+        o.apply_retention = true; // without retention_days
+        assert!(matches!(o.validate(), Err(DrainError::BadOptions(_))));
+
+        assert_eq!(fx.filter_calls(), 0, "startup errors touch nothing");
+    }
+
+    // -- pure range/schedule math ---------------------------------------------------
+
+    #[test]
+    fn drain_range_semantics() {
+        // First tick: from = creation time.
+        assert_eq!(
+            drain_range(None, DAY0, DAY0 + HOUR_MS),
+            Some((DAY0, DAY0 + HOUR_MS))
+        );
+        // Negative creation clamps to epoch 0.
+        assert_eq!(drain_range(None, -5, 10), Some((0, 10)));
+        // Later ticks resume at the HWM.
+        assert_eq!(
+            drain_range(Some(DAY0 + HOUR_MS), DAY0, DAY0 + 2 * HOUR_MS),
+            Some((DAY0 + HOUR_MS, DAY0 + 2 * HOUR_MS))
+        );
+        // Regression / no-progress → skip (monotonic HWM).
+        assert_eq!(
+            drain_range(Some(DAY0 + HOUR_MS), DAY0, DAY0 + HOUR_MS),
+            None
+        );
+        assert_eq!(drain_range(Some(DAY0 + HOUR_MS), DAY0, DAY0), None);
+        // Group younger than the cutoff → skip.
+        assert_eq!(drain_range(None, DAY0 + HOUR_MS, DAY0 + HOUR_MS), None);
+        assert_eq!(drain_range(None, DAY0 + 2 * HOUR_MS, DAY0 + HOUR_MS), None);
+    }
+
+    #[test]
+    fn sweep_due_semantics() {
+        assert!(!sweep_due(100, 100, 50), "not due at t=0");
+        assert!(!sweep_due(100, 149, 50));
+        assert!(sweep_due(100, 150, 50), "due exactly at one period");
+        assert!(sweep_due(100, 500, 50));
+        assert!(!sweep_due(100, 500, 0), "0 = off");
+        assert!(!sweep_due(100, 50, 50), "clock regression never triggers");
+    }
+
+    #[test]
+    fn sweep_range_clamps_and_orders() {
+        assert_eq!(
+            sweep_range(100, 1_000, 10),
+            Some((0, 90)),
+            "clamped at epoch 0"
+        );
+        assert_eq!(sweep_range(1_000, 300, 100), Some((700, 900)));
+        assert_eq!(sweep_range(100, 50, 60), None, "depth <= min_age → empty");
+    }
+
+    #[test]
+    fn group_sweep_range_clamps_to_creation() {
+        assert_eq!(group_sweep_range(700, 900, 0), Some((700, 900)));
+        assert_eq!(group_sweep_range(700, 900, 800), Some((800, 900)));
+        assert_eq!(
+            group_sweep_range(700, 900, 900),
+            None,
+            "younger than the window"
+        );
+        assert_eq!(group_sweep_range(700, 900, -1), Some((700, 900)));
+    }
+}

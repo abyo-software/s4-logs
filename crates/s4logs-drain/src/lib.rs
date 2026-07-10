@@ -36,6 +36,7 @@
 
 pub mod cw;
 pub mod discover;
+pub mod follow;
 pub mod job;
 pub mod manifest;
 pub mod progress;
@@ -49,6 +50,7 @@ pub(crate) mod testutil;
 
 pub use cw::{AwsCwSource, BackoffConfig, CwError, CwEvent, CwEventPage, CwSource, LogGroupInfo};
 pub use discover::{DiscoverError, GroupSelector, discover_log_groups};
+pub use follow::{FollowJob, FollowOptions, FollowStatus, FollowSummary};
 pub use job::{
     CW_ASSUMED_GZIP_RATIO, CW_STORAGE_USD_PER_GIB_MONTH, DrainError, DrainJob, DrainOptions,
     DrainReport, GroupDrainResult, MultiDrainReport, S3_STORAGE_USD_PER_GIB_MONTH, drain_groups,
