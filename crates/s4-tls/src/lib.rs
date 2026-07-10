@@ -96,7 +96,9 @@ pub enum TlsConfig {
         /// the `mailto:` scheme is added automatically if absent).
         contacts: Vec<String>,
         /// Directory used to cache the ACME account key and issued
-        /// certificates across restarts.
+        /// certificates across restarts. Created if missing and, on unix,
+        /// forced to mode `0o700` before use (it holds private keys; see
+        /// `harden_acme_cache_dir`).
         cache_dir: PathBuf,
         /// Use the Let's Encrypt staging environment instead of production.
         /// Staging has relaxed rate limits but issues untrusted certificates;
@@ -297,12 +299,54 @@ where
         .map_err(TlsError::Io)
 }
 
+/// Create the ACME cache directory (and any missing parents) and, on unix,
+/// force its mode to `0o700`.
+///
+/// The cache holds the ACME account key and issued certificate private keys;
+/// left to the process umask (typically `022`) it would be group/world
+/// readable. The mode is enforced on pre-existing directories too — tightening
+/// an already-populated cache is correct, it must be private. On non-unix
+/// targets the directory is only created (there is no mode to harden).
+///
+/// Honest limitation: modes of files *inside* a pre-existing directory are
+/// left untouched; the `0o700` directory itself denies traversal to other
+/// users, which is what makes the contents unreachable.
+fn harden_acme_cache_dir(cache_dir: &Path) -> Result<(), TlsError> {
+    std::fs::create_dir_all(cache_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The ACME directory URL for the requested environment. Pure and extracted
+/// so the staging/production selection is unit-testable: picking the wrong
+/// directory is otherwise only observable against a live ACME endpoint, and
+/// shipping production traffic to staging (or vice versa, burning production
+/// rate limits) is an expensive mistake.
+fn acme_directory_url(staging: bool) -> &'static str {
+    if staging {
+        rustls_acme::acme::LETS_ENCRYPT_STAGING_DIRECTORY
+    } else {
+        rustls_acme::acme::LETS_ENCRYPT_PRODUCTION_DIRECTORY
+    }
+}
+
 /// Serve over TLS using ACME (Let's Encrypt) certificate management.
 ///
 /// The [`AcmeState`](rustls_acme::AcmeState) stream MUST be driven for
 /// certificates to be acquired and renewed; we spawn a task that polls it for
 /// the lifetime of the server. `axum-server`'s [`AxumAcceptor`] performs the
 /// TLS-ALPN-01 challenge inline on the same socket as regular traffic.
+///
+/// Testing note: cache-dir hardening, listener bind, TCP accept and graceful
+/// shutdown of this path are covered end-to-end in `tests/serve_roundtrip.rs`
+/// (no certificate needs to exist for any of those). The
+/// certificate-lifecycle events inside the driver loop below
+/// (`Some(Ok)`/`Some(Err)`/`None` arms) are only reachable against a live
+/// ACME directory and are accepted as untested locally.
 async fn serve_acme<F>(
     router: axum::Router,
     addr: SocketAddr,
@@ -332,10 +376,14 @@ where
         })
         .collect();
 
+    // The cache stores the ACME account key and certificate private keys;
+    // make the directory private *before* DirCache ever touches it.
+    harden_acme_cache_dir(cache_dir)?;
+
     let mut state = AcmeConfig::new(domains.iter().map(String::as_str))
         .contact(contacts.iter().map(String::as_str))
         .cache(DirCache::new(cache_dir.to_path_buf()))
-        .directory_lets_encrypt(!staging)
+        .directory(acme_directory_url(staging))
         .state();
 
     let acceptor = state.axum_acceptor(state.default_rustls_config());
@@ -489,6 +537,51 @@ mod tests {
         assert!(
             matches!(err, TlsError::NoCertificates),
             "expected NoCertificates, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acme_cache_dir_is_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+
+        // Fresh directory (with a missing parent): created and private.
+        let fresh = dir.path().join("acme").join("cache");
+        harden_acme_cache_dir(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "fresh ACME cache dir must be 0700");
+
+        // Pre-existing 0755 directory: tightened to 0700 (an existing ACME
+        // cache holding account keys must become private, not stay open).
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        harden_acme_cache_dir(&existing).unwrap();
+        let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "pre-existing ACME cache dir must be tightened to 0700"
+        );
+    }
+
+    #[test]
+    fn acme_directory_url_selects_environment() {
+        let staging = acme_directory_url(true);
+        let production = acme_directory_url(false);
+        assert_ne!(staging, production);
+        assert!(
+            staging.contains("acme-staging-v02"),
+            "staging must hit the staging directory, got {staging}"
+        );
+        assert!(
+            production.starts_with("https://acme-v02.api.letsencrypt.org"),
+            "production must hit the production directory, got {production}"
+        );
+        assert!(
+            !production.contains("staging"),
+            "production must never point at staging, got {production}"
         );
     }
 

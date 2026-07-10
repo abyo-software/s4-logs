@@ -16,3 +16,10 @@ workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# Bolero fuzz targets (`tests/fuzz_bolero.rs`) — same `check!` API drives the
+# random engine under plain `cargo test` and coverage-guided libfuzzer via
+# `cargo bolero test` (nightly fuzz workflow). Crate-local (not a workspace
+# dep), same 0.13 line as s4logs-core.
+bolero = "0.13"

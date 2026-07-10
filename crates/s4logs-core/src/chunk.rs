@@ -293,6 +293,34 @@ mod tests {
     }
 
     #[test]
+    fn accessors_sum_committed_and_pending_exactly() {
+        // `accessors_track_pushed_records` uses a tiny frame target, so every
+        // push cuts a frame and `pending` is always empty at observation time
+        // — which is exactly why the `+` → `-` mutants in `uncompressed_len`
+        // / `record_count` survived mutation testing (x + 0 == x - 0). Pin
+        // the sum with BOTH sides non-zero: one committed frame AND one
+        // pending record, asserted by exact equality.
+        let long = rec(1, &"x".repeat(200));
+        let short = rec(2, "hi");
+        let (mut l1, mut l2) = (Vec::new(), Vec::new());
+        long.append_jsonl(&mut l1).unwrap();
+        short.append_jsonl(&mut l2).unwrap();
+
+        let mut w = ChunkWriter::new(ChunkConfig {
+            frame_target_bytes: 128, // < l1 (cuts), > l2 (stays pending)
+            zstd_level: 3,
+        });
+        w.push(&long).unwrap(); // cut: committed_off = l1, pending empty
+        w.push(&short).unwrap(); // pending = l2
+        assert_eq!(
+            w.uncompressed_len(),
+            (l1.len() + l2.len()) as u64,
+            "must be committed + pending, not committed - pending"
+        );
+        assert_eq!(w.record_count(), 2, "must be committed + pending records");
+    }
+
+    #[test]
     fn encode_does_not_consume_and_matches_finish() {
         let mut w = ChunkWriter::new(ChunkConfig::default());
         w.push(&rec(100, "hello")).unwrap();

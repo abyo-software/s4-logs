@@ -17,6 +17,7 @@
 //! application that has its own state.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::Router;
 use axum::http::{StatusCode, header};
@@ -26,9 +27,18 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 
 pub use metrics_exporter_prometheus::PrometheusHandle;
 
+/// Upper bound on how long `GET /ready` waits for [`ReadinessProbe::ready`].
+///
+/// A stuck probe (e.g. an S3 check wedged behind a mutex) must not hang every
+/// `/ready` request indefinitely — load balancers and kubelets treat a hang
+/// worse than a fast 503. On elapse the endpoint answers 503 with body
+/// `"not ready: probe timeout"`, distinguishable from an honest
+/// `"not ready"` probe verdict.
+pub const READY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Async readiness hook. A daemon implements this for its backend (e.g. a
 /// cached S3 listing probe plus the last flush outcome); [`health_router`]
-/// calls it on every `GET /ready`.
+/// calls it on every `GET /ready` (bounded by [`READY_PROBE_TIMEOUT`]).
 #[async_trait::async_trait]
 pub trait ReadinessProbe: Send + Sync {
     /// `true` → `/ready` returns 200 `"ready"`; `false` → 503 `"not ready"`.
@@ -66,7 +76,10 @@ pub fn install_recorder() -> Option<PrometheusHandle> {
 /// Build a self-contained observability [`Router`] serving:
 ///
 /// - `GET /health` → 200 `"ok"` (unconditional liveness),
-/// - `GET /ready` → `probe.ready().await` ? 200 `"ready"` : 503 `"not ready"`,
+/// - `GET /ready` → `probe.ready().await` ? 200 `"ready"` : 503 `"not ready"`.
+///   The probe await is bounded by [`READY_PROBE_TIMEOUT`]; a probe that does
+///   not answer in time yields 503 `"not ready: probe timeout"` (a stuck
+///   probe must degrade to a fast 503, never hang the endpoint),
 /// - `GET /metrics` → the rendered Prometheus exposition (or empty when no
 ///   recorder is installed), as `text/plain`.
 ///
@@ -81,10 +94,14 @@ pub fn health_router(metrics: Option<PrometheusHandle>, probe: Arc<dyn Readiness
 }
 
 async fn ready(axum::extract::State(state): axum::extract::State<ObsState>) -> Response {
-    if state.probe.ready().await {
-        (StatusCode::OK, "ready").into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response()
+    match tokio::time::timeout(READY_PROBE_TIMEOUT, state.probe.ready()).await {
+        Ok(true) => (StatusCode::OK, "ready").into_response(),
+        Ok(false) => (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response(),
+        // Distinguish "the probe said no" from "the probe never answered":
+        // operators debugging a flapping /ready need to know which one it is.
+        Err(_elapsed) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "not ready: probe timeout").into_response()
+        }
     }
 }
 
@@ -176,12 +193,55 @@ mod tests {
         assert_eq!(body_string(resp).await, "ready");
     }
 
+    /// Probe that never resolves — models a wedged backend check (e.g. an S3
+    /// probe stuck behind a mutex).
+    struct StuckProbe;
+
+    #[async_trait::async_trait]
+    impl ReadinessProbe for StuckProbe {
+        async fn ready(&self) -> bool {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_times_out_on_stuck_probe() {
+        let router = health_router(None, Arc::new(StuckProbe));
+        let t0 = tokio::time::Instant::now();
+        // Outer guard: with the paused clock this virtual minute elapses
+        // instantly if /ready hangs, turning "hangs forever" into a clean
+        // assertion failure instead of a wedged test.
+        let resp = tokio::time::timeout(Duration::from_secs(60), router.oneshot(get("/ready")))
+            .await
+            .expect("/ready must answer despite a stuck probe, not hang")
+            .unwrap();
+        assert!(
+            t0.elapsed() >= READY_PROBE_TIMEOUT,
+            "must wait the full probe budget before giving up"
+        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_string(resp).await, "not ready: probe timeout");
+    }
+
     #[tokio::test]
     async fn ready_reflects_probe_false() {
         let router = health_router(None, Arc::new(StubProbe(false)));
         let resp = router.oneshot(get("/ready")).await.unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body_string(resp).await, "not ready");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_signal_pends_without_a_signal() {
+        // With neither SIGTERM nor ctrl-c arriving, the future must stay
+        // pending — a shutdown future that resolves on its own would tear
+        // down every daemon right after startup. One virtual hour elapses
+        // instantly under the paused clock.
+        let outcome = tokio::time::timeout(Duration::from_secs(3600), shutdown_signal()).await;
+        assert!(
+            outcome.is_err(),
+            "shutdown_signal resolved without any signal being delivered"
+        );
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{ChecksumAlgorithm, StorageClass};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 /// Errors from the generic S3 primitives. Callers (e.g. `s4logs-core`) that
 /// carry their own richer error type convert via `From`.
@@ -37,6 +37,27 @@ pub enum ObjStoreError {
     },
     #[error("object not found: {key}")]
     NotFound { key: String },
+    /// A ranged GET returned more bytes than the request asked for — the
+    /// endpoint ignored or mishandled the `Range` header. The body read is
+    /// aborted as soon as the overrun is observed, so `got` is the byte count
+    /// seen up to that point (a lower bound on what the endpoint tried to
+    /// send), or the declared `Content-Length` when the overrun is already
+    /// visible in the response headers.
+    #[error(
+        "range GET for key {key} overran the request: expected at most {expected} bytes, endpoint sent {got}+"
+    )]
+    RangeOverrun {
+        key: String,
+        expected: u64,
+        got: u64,
+    },
+    /// `ListObjectsV2` reported `IsTruncated = true` without a
+    /// `NextContinuationToken`. The listing cannot be continued, and returning
+    /// the partial key set as success would silently drop keys.
+    #[error(
+        "ListObjectsV2 for prefix {prefix} reported a truncated page without a continuation token"
+    )]
+    ListTruncated { prefix: String },
 }
 
 /// Boxes any SDK error into [`ObjStoreError::Aws`]. `key` is the object key for
@@ -196,6 +217,24 @@ impl ObjectStore {
     }
 
     /// Fetch `[start, end_exclusive)` of the object body.
+    ///
+    /// Sends `Range: bytes=start-(end_exclusive-1)` and enforces the response
+    /// against the requested span:
+    ///
+    /// - **Longer than requested** → [`ObjStoreError::RangeOverrun`]. A
+    ///   malicious or broken S3-compatible endpoint could ignore the `Range`
+    ///   header and stream the whole object; the body is read incrementally
+    ///   and aborted the moment the accumulated length would exceed the span,
+    ///   so peak allocation stays bounded by the requested length (plus one
+    ///   in-flight transport chunk), never by the object size. A response
+    ///   whose `Content-Length` already declares the overrun is rejected
+    ///   before any body byte is buffered.
+    /// - **Shorter than requested** → returned as-is. S3 legitimately clamps
+    ///   a range whose end exceeds the object size and returns the shorter
+    ///   tail, so a short body is not an error at this layer. Callers that
+    ///   require the exact span validate the returned length themselves (the
+    ///   CLI scan path refuses to decode a short frame, and the zstd/sidecar
+    ///   checks catch corruption downstream).
     pub async fn get_range(
         &self,
         key: &str,
@@ -207,6 +246,7 @@ impl ObjectStore {
         if start >= end_exclusive {
             return Ok(Bytes::new());
         }
+        let want = end_exclusive - start;
         let resp = match self
             .client
             .get_object()
@@ -229,15 +269,60 @@ impl ObjectStore {
                 return Err(aws_err("GetObject(range)", key, err));
             }
         };
-        let data = resp
-            .body
-            .collect()
+        // Fast-fail on a *declared* overrun before buffering anything.
+        let declared = resp.content_length().and_then(|l| u64::try_from(l).ok());
+        if let Some(declared) = declared
+            && declared > want
+        {
+            return Err(ObjStoreError::RangeOverrun {
+                key: key.to_owned(),
+                expected: want,
+                got: declared,
+            });
+        }
+        // A correct response is at most `want` bytes (the caller's own span),
+        // so pre-reserving it is bounded by the request, not by the endpoint.
+        // A declared shorter body reserves only what was declared; an
+        // unconvertible capacity (32-bit target) degrades to growth-on-demand.
+        let cap = declared.unwrap_or(want).min(want);
+        let mut buf = BytesMut::with_capacity(usize::try_from(cap).unwrap_or(0));
+        let mut body = resp.body;
+        while let Some(chunk) = body
+            .try_next()
             .await
-            .map_err(|e| aws_err("GetObject(range body)", key, e))?;
-        Ok(data.into_bytes())
+            .map_err(|e| aws_err("GetObject(range body)", key, e))?
+        {
+            let total = buf.len() as u64 + chunk.len() as u64;
+            if total > want {
+                // Abort the stream: a lying endpoint must not force an
+                // object-sized allocation.
+                return Err(ObjStoreError::RangeOverrun {
+                    key: key.to_owned(),
+                    expected: want,
+                    got: total,
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf.freeze())
     }
 
     /// All keys under `key_prefix` (paginated to exhaustion, lexicographic).
+    ///
+    /// Pagination follows `NextContinuationToken`. A page that reports
+    /// `IsTruncated = true` but carries no token cannot be continued and fails
+    /// with [`ObjStoreError::ListTruncated`] — returning the partial key set
+    /// as success would silently drop keys. (The reverse inconsistency —
+    /// a missing/false `IsTruncated` alongside a present token, seen on some
+    /// S3-compatible stores — still follows the token.)
+    ///
+    /// Trust model / memory: the returned `Vec` grows with the number of keys
+    /// under the prefix — there is deliberately no cap. The bucket and
+    /// endpoint are operator-owned infrastructure configured at deploy time,
+    /// not an untrusted input source, and legitimate archives can be huge.
+    /// Callers keep listings small by narrowing the prefix (e.g. the per-`dt`
+    /// day partitions in s4logs); pointing this at a prefix with tens of
+    /// millions of keys costs memory proportional to the key count.
     pub async fn list_keys(&self, key_prefix: &str) -> Result<Vec<String>, ObjStoreError> {
         let mut keys = Vec::new();
         let mut token: Option<String> = None;
@@ -261,6 +346,13 @@ impl ObjectStore {
             // present token always means another page.
             token = page.next_continuation_token().map(str::to_owned);
             if token.is_none() {
+                // No way to continue: a page that still claims truncation
+                // would mean silently dropped keys — surface it instead.
+                if page.is_truncated() == Some(true) {
+                    return Err(ObjStoreError::ListTruncated {
+                        prefix: key_prefix.to_owned(),
+                    });
+                }
                 break;
             }
         }
@@ -324,6 +416,16 @@ mod tests {
         let s = ObjectStore::new(client, "b", "/p/");
         assert_eq!(s.prefix(), "p/");
         assert_eq!(s.bucket(), "b");
+        assert_eq!(s.storage_class(), None);
+    }
+
+    #[test]
+    fn storage_class_accessor_reflects_builder() {
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, []);
+        let s =
+            ObjectStore::new(client, "b", "p").with_storage_class(Some(StorageClass::GlacierIr));
+        assert_eq!(s.storage_class(), Some(&StorageClass::GlacierIr));
+        let s = s.with_storage_class(None);
         assert_eq!(s.storage_class(), None);
     }
 
@@ -458,6 +560,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_range_oversized_body_is_range_overrun() {
+        // A hostile/broken endpoint ignores `Range: bytes=0-9` and streams a
+        // 100-byte body. The read must abort with a typed error instead of
+        // collecting (and returning) the whole thing.
+        let rule = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|inp| inp.range() == Some("bytes=0-9"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .body(ByteStream::from_static(&[0u8; 100]))
+                    .build()
+            });
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
+        let err = store(client).get_range("k", 0, 10).await.unwrap_err();
+        match err {
+            ObjStoreError::RangeOverrun { key, expected, got } => {
+                assert_eq!(key, "k");
+                assert_eq!(expected, 10);
+                assert!(got > 10, "got must reflect the overrun, was {got}");
+            }
+            other => panic!("expected RangeOverrun, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_range_declared_overrun_rejected_from_content_length() {
+        // The response *declares* the overrun in Content-Length; it must be
+        // rejected before any body byte is buffered (got = declared length).
+        let rule = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|inp| inp.range() == Some("bytes=0-9"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .content_length(1_000_000)
+                    .body(ByteStream::from_static(b"0123456789"))
+                    .build()
+            });
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
+        let err = store(client).get_range("k", 0, 10).await.unwrap_err();
+        match err {
+            ObjStoreError::RangeOverrun { expected, got, .. } => {
+                assert_eq!(expected, 10);
+                assert_eq!(got, 1_000_000, "declared Content-Length is the evidence");
+            }
+            other => panic!("expected RangeOverrun, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_range_overrun_detected_with_nonzero_start() {
+        // The span length is end - start, NOT a function of end alone: for
+        // 10..20 an 11-byte body is one over. Pins the `want` arithmetic
+        // (an end+start slip would make want=30 and accept this body).
+        let rule = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|inp| inp.range() == Some("bytes=10-19"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .body(ByteStream::from_static(&[0u8; 11]))
+                    .build()
+            });
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
+        let err = store(client).get_range("k", 10, 20).await.unwrap_err();
+        match err {
+            ObjStoreError::RangeOverrun { expected, got, .. } => {
+                assert_eq!(expected, 10);
+                assert_eq!(got, 11);
+            }
+            other => panic!("expected RangeOverrun, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_range_exactly_declared_and_sized_body_is_accepted() {
+        // Boundary: a body of EXACTLY the requested length — with the
+        // Content-Length declaring exactly that — is the correct case and
+        // must never be flagged as overrun (both the declared check and the
+        // streaming check are strict `>`).
+        let rule = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|inp| inp.range() == Some("bytes=10-19"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .content_length(10)
+                    .body(ByteStream::from_static(b"0123456789"))
+                    .build()
+            });
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
+        let body = store(client).get_range("k", 10, 20).await.unwrap();
+        assert_eq!(body, Bytes::from_static(b"0123456789"));
+    }
+
+    #[tokio::test]
+    async fn get_range_short_tail_is_returned_as_is() {
+        // S3 legitimately clamps a range whose end exceeds the object size and
+        // returns the shorter tail; that stays a success here — callers that
+        // need the exact span validate the length themselves (see method doc).
+        let rule = mock!(aws_sdk_s3::Client::get_object)
+            .match_requests(|inp| inp.range() == Some("bytes=0-99"))
+            .then_output(|| {
+                GetObjectOutput::builder()
+                    .body(ByteStream::from_static(b"0123456789"))
+                    .build()
+            });
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
+        let body = store(client).get_range("k", 0, 100).await.unwrap();
+        assert_eq!(body, Bytes::from_static(b"0123456789"));
+    }
+
+    #[tokio::test]
     async fn get_range_empty_span_skips_the_request() {
         // Unmatchable rule: any GetObject call would panic the mock harness.
         let rule = mock!(aws_sdk_s3::Client::get_object)
@@ -500,6 +708,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_keys_truncated_page_without_token_is_typed_error() {
+        // IsTruncated=true with no NextContinuationToken: the listing cannot
+        // be continued — partial keys must not be returned as success.
+        let rule = mock!(aws_sdk_s3::Client::list_objects_v2).then_output(|| {
+            ListObjectsV2Output::builder()
+                .contents(Object::builder().key("s4logs/data/a").build())
+                .is_truncated(true)
+                .build()
+        });
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
+        let err = store(client).list_keys("s4logs/data/").await.unwrap_err();
+        assert!(
+            matches!(err, ObjStoreError::ListTruncated { ref prefix } if prefix == "s4logs/data/"),
+            "expected ListTruncated, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn exists_maps_head_object() {
         let found = mock!(aws_sdk_s3::Client::head_object)
             .match_requests(|inp| inp.key() == Some("present"))
@@ -511,5 +737,29 @@ mod tests {
         let s = store(client);
         assert!(s.exists("present").await.unwrap());
         assert!(!s.exists("absent").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn exists_surfaces_non_not_found_errors() {
+        // Only a genuine 404 means "doesn't exist"; anything else (here an
+        // AccessDenied) must surface as an error — reporting it as `false`
+        // would let a permissions problem masquerade as a missing object.
+        let rule = mock!(aws_sdk_s3::Client::head_object).then_error(|| {
+            HeadObjectError::generic(
+                ErrorMetadata::builder()
+                    .code("AccessDenied")
+                    .message("denied")
+                    .build(),
+            )
+        });
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
+        let err = store(client).exists("k").await.unwrap_err();
+        match err {
+            ObjStoreError::Aws { op, key, .. } => {
+                assert_eq!(op, "HeadObject");
+                assert_eq!(key, "k");
+            }
+            other => panic!("expected Aws, got {other:?}"),
+        }
     }
 }

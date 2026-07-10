@@ -43,9 +43,12 @@
 //! dimension sets, or a scalar metric fanned out over thousands of dimension
 //! sets) can amplify into hundreds of GiB of allocation before any caller-side
 //! guard runs. **Do not call [`EmfDocument::samples`] on untrusted or unbounded
-//! input.** Use [`EmfDocument::samples_bounded`] instead: it computes a
-//! length-only pre-estimate and returns [`EmfError::ExpansionTooLarge`] *before*
-//! allocating if either the sample-count or value-element bound is exceeded.
+//! input.** Use [`EmfDocument::samples_bounded_bytes`] instead: it computes a
+//! pre-estimate of the flattened sample count, f64 element count, AND cloned
+//! metadata string bytes, and returns [`EmfError::ExpansionTooLarge`] /
+//! [`EmfError::MetadataTooLarge`] *before* allocating if any bound is
+//! exceeded. [`EmfDocument::samples_bounded`] is the cheaper length-only
+//! variant for input whose string sizes are already bounded elsewhere.
 
 use serde_json::{Map, Value};
 
@@ -144,6 +147,48 @@ pub enum EmfError {
         /// The caller-supplied value-element cap.
         max_values: usize,
     },
+
+    /// [`EmfDocument::samples_bounded_bytes`] estimated that flattening would
+    /// clone more metadata string content than the caller-supplied byte cap,
+    /// so it refused to materialize the sample vector.
+    ///
+    /// `metadata_bytes` is a pre-estimate (saturating arithmetic) of the total
+    /// string content bytes [`EmfDocument::samples`] would clone across every
+    /// sample: namespace + metric name + unit + each resolved dimension
+    /// (key, value) pair. Vec/String container overhead is not included —
+    /// this bounds content bytes, not allocator-level footprint.
+    #[error(
+        "EMF metadata expansion too large: {metadata_bytes} bytes of cloned \
+         strings (max {max_metadata_bytes})"
+    )]
+    MetadataTooLarge {
+        /// Estimated total metadata string content bytes `samples()` would
+        /// clone, saturating.
+        metadata_bytes: usize,
+        /// The caller-supplied metadata byte cap.
+        max_metadata_bytes: usize,
+    },
+
+    /// A builder metric member was given a non-finite (`NaN` / `±Inf`) value.
+    ///
+    /// JSON has no representation for non-finite numbers, so there is nothing
+    /// faithful [`EmfBuilder::build`] could emit; silently rewriting the value
+    /// (e.g. to `0`) would misreport the metric. `name` is the first offending
+    /// metric member recorded by the builder.
+    #[error("metric `{name}` was given a non-finite (NaN/Inf) value, which JSON cannot represent")]
+    NonFiniteMetricValue {
+        /// The first metric member that received a non-finite value.
+        name: String,
+    },
+
+    /// The builder's member map contains the reserved key `_aws`.
+    ///
+    /// The `_aws` member is where [`EmfBuilder::build`] writes the metadata
+    /// block; a caller-supplied member of that name would be silently
+    /// overwritten (and could never round-trip through [`parse`], which
+    /// strips `_aws` before exposing [`EmfDocument::members`]).
+    #[error("EMF member name `_aws` is reserved for the metadata block")]
+    ReservedMemberName,
 }
 
 /// A single metric definition inside a directive's `Metrics` array.
@@ -603,18 +648,18 @@ impl EmfDocument {
     /// sample — each dimension key/value, plus the directive's `namespace`,
     /// the metric's `name`, and its optional `unit` — and those allocations
     /// are **not** counted by `max_values` (which bounds f64 elements, not
-    /// bytes). The total byte allocation is implicitly bounded by
-    /// `max_samples × (dimensions-per-set × dim-str-len + namespace-len +
-    /// metric-name-len + unit-len)`, but [`parse`] does **not** enforce any
-    /// of those per-string lengths: a 100 MiB JSON string in a dimension
-    /// value, namespace, or metric name parses cleanly and is then cloned
-    /// per sample. Callers that consume *untrusted* EMF MUST also cap the
-    /// input JSON size upstream (the natural place is the HTTP request body
-    /// limit, e.g. 1 MiB); `samples_bounded` is the second line of defence,
-    /// not the first. A future minor release may add a
-    /// `samples_bounded_bytes` variant that includes byte-level metadata
-    /// caps; the current method is intentionally scoped to the f64
-    /// expansion model, which is where the multiplicative blow-up lives.
+    /// bytes). [`parse`] does **not** enforce any of those per-string
+    /// lengths: a 100 MiB JSON string in a dimension value, namespace, or
+    /// metric name parses cleanly and is then cloned per sample, so a
+    /// document can pass both length caps here and still amplify into
+    /// gigabytes of string cloning. Use
+    /// [`EmfDocument::samples_bounded_bytes`] — this method plus a byte-level
+    /// metadata cap — when consuming untrusted input. In either case callers
+    /// MUST also cap the input JSON size upstream (the natural place is the
+    /// HTTP request body limit, e.g. 1 MiB); these bounds are the second line
+    /// of defence, not the first. This method is retained as the cheaper
+    /// variant for input whose string sizes are already bounded elsewhere; it
+    /// is intentionally scoped to the f64 expansion model.
     ///
     /// # Errors
     ///
@@ -632,6 +677,122 @@ impl EmfDocument {
                 values,
                 max_samples,
                 max_values,
+            });
+        }
+        Ok(self.samples())
+    }
+
+    /// Pre-estimate of the metadata **string content bytes**
+    /// [`EmfDocument::samples`] would clone, computed with saturating
+    /// arithmetic and without materializing anything.
+    ///
+    /// For each flattened sample (one per directive × metric × dimension-set)
+    /// `samples()` clones: the directive's `namespace`, the metric `name`,
+    /// its optional `unit`, and every resolved dimension `(key, value)` pair
+    /// of the sample's dimension set. This sums those `str::len()`s.
+    ///
+    /// Exactness: for documents that came through [`parse`] this matches what
+    /// `samples()` clones byte-for-byte. For a hand-built [`EmfDocument`], a
+    /// dimension key whose member is missing or not a string contributes 0 —
+    /// which is still exact, because `samples()` skips that pair entirely
+    /// (neither key nor value is cloned). Directives with no dimension sets
+    /// contribute 0, mirroring `samples()` emitting nothing for them.
+    ///
+    /// Only string *content* bytes are counted: per-`String`/`Vec` container
+    /// overhead (3 words each) and the `f64` payload (bounded separately by
+    /// `max_values`) are not included.
+    fn metadata_bytes_estimate(&self) -> usize {
+        let mut bytes: usize = 0;
+        for directive in &self.directives {
+            if directive.dimension_sets.is_empty() {
+                // No samples emitted for this directive — see samples().
+                continue;
+            }
+            // Dimension (key, value) clone cost of ONE pass over all this
+            // directive's dimension sets; incurred once per metric below.
+            let mut sets_dim_bytes: usize = 0;
+            for set in &directive.dimension_sets {
+                for key in set {
+                    if let Some(value) = self.members.get(key).and_then(Value::as_str) {
+                        sets_dim_bytes = sets_dim_bytes
+                            .saturating_add(key.len())
+                            .saturating_add(value.len());
+                    }
+                }
+            }
+            let sets = directive.dimension_sets.len();
+            for metric in &directive.metrics {
+                let per_sample_fixed = directive
+                    .namespace
+                    .len()
+                    .saturating_add(metric.name.len())
+                    .saturating_add(metric.unit.as_deref().map_or(0, str::len));
+                bytes = bytes
+                    .saturating_add(per_sample_fixed.saturating_mul(sets))
+                    .saturating_add(sets_dim_bytes);
+            }
+        }
+        bytes
+    }
+
+    /// Byte-aware variant of [`EmfDocument::samples_bounded`]: everything that
+    /// method bounds, **plus** a cap on the metadata string content bytes that
+    /// flattening would clone.
+    ///
+    /// [`EmfDocument::samples`] clones several `String` fields per sample —
+    /// the directive's `namespace`, the metric `name`, its optional `unit`,
+    /// and every resolved dimension `(key, value)` pair. Those bytes are
+    /// multiplied by the dimension-set fan-out, so a document that stays
+    /// comfortably inside `max_samples`/`max_values` (e.g. one scalar metric
+    /// across 4 096 dimension sets, each resolving to a 1 MiB string) can
+    /// still amplify into gigabytes of string cloning. `max_metadata_bytes`
+    /// closes that gap: the estimate is computed pre-materialization with
+    /// saturating arithmetic, and for parsed documents it matches what
+    /// `samples()` would clone byte-for-byte.
+    ///
+    /// When all three caps pass, the result is **identical** to
+    /// [`EmfDocument::samples`] for a valid document.
+    ///
+    /// # What is *not* bounded by this method
+    ///
+    /// - Per-`String`/`Vec` container overhead (3 words each) and allocator
+    ///   slack are not counted — only string content bytes. Leave headroom in
+    ///   the cap rather than sizing it to your exact memory budget.
+    /// - The parse-time footprint of the document itself: [`parse`] does not
+    ///   enforce any input-size limit, so callers consuming *untrusted* EMF
+    ///   MUST still cap the input JSON size upstream (the natural place is
+    ///   the HTTP request body limit, e.g. 1 MiB). This method bounds the
+    ///   *expansion*, not the input.
+    ///
+    /// # Errors
+    ///
+    /// Returns — *before any materialization or cloning*:
+    ///
+    /// - [`EmfError::ExpansionTooLarge`] if the length-only estimate exceeds
+    ///   `max_samples` or `max_values` (same as
+    ///   [`EmfDocument::samples_bounded`]; length overruns keep this variant).
+    /// - [`EmfError::MetadataTooLarge`] if the metadata byte estimate exceeds
+    ///   `max_metadata_bytes`.
+    pub fn samples_bounded_bytes(
+        &self,
+        max_samples: usize,
+        max_values: usize,
+        max_metadata_bytes: usize,
+    ) -> Result<Vec<EmfSample>, EmfError> {
+        let (samples, values) = self.expansion_estimate();
+        if samples > max_samples || values > max_values {
+            return Err(EmfError::ExpansionTooLarge {
+                samples,
+                values,
+                max_samples,
+                max_values,
+            });
+        }
+        let metadata_bytes = self.metadata_bytes_estimate();
+        if metadata_bytes > max_metadata_bytes {
+            return Err(EmfError::MetadataTooLarge {
+                metadata_bytes,
+                max_metadata_bytes,
             });
         }
         Ok(self.samples())
@@ -703,6 +864,16 @@ pub struct EmfBuilder {
     timestamp: i64,
     directives: Vec<MetricDirective>,
     members: Map<String, Value>,
+    /// First metric member that was given a non-finite (`NaN`/`±Inf`) value.
+    ///
+    /// The fluent setters stay infallible; the offence is recorded here and
+    /// surfaced by [`EmfBuilder::build`] as
+    /// [`EmfError::NonFiniteMetricValue`]. Deliberately sticky: overwriting
+    /// the member with a finite value later does NOT clear it — the caller
+    /// already tried to emit unrepresentable data once, and silently
+    /// forgetting that would reintroduce the misreporting this guards
+    /// against. Construct a fresh builder instead.
+    non_finite_metric: Option<String>,
 }
 
 impl EmfBuilder {
@@ -713,6 +884,7 @@ impl EmfBuilder {
             timestamp: timestamp_ms,
             directives: Vec::new(),
             members: Map::new(),
+            non_finite_metric: None,
         }
     }
 
@@ -731,9 +903,18 @@ impl EmfBuilder {
     }
 
     /// Set a scalar metric value.
+    ///
+    /// A non-finite `value` (`NaN`/`±Inf`) is unrepresentable in JSON; it is
+    /// recorded and [`EmfBuilder::build`] will return
+    /// [`EmfError::NonFiniteMetricValue`] naming this member (this method
+    /// stays infallible so the fluent chain is uninterrupted).
     #[must_use]
     pub fn metric_value(mut self, name: impl Into<String>, value: f64) -> Self {
-        self.members.insert(name.into(), json_number(value));
+        let name = name.into();
+        if !value.is_finite() {
+            self.record_non_finite(&name);
+        }
+        self.members.insert(name, json_number(value));
         self
     }
 
@@ -741,6 +922,11 @@ impl EmfBuilder {
     /// (the high-cardinality histogram form). When `counts` is supplied, the
     /// member is emitted as `{ "Values": [...], "Counts": [...] }`; otherwise
     /// as a plain array.
+    ///
+    /// A non-finite element (`NaN`/`±Inf`) in `values` OR `counts` is
+    /// unrepresentable in JSON; it is recorded and [`EmfBuilder::build`] will
+    /// return [`EmfError::NonFiniteMetricValue`] naming this member (this
+    /// method stays infallible so the fluent chain is uninterrupted).
     #[must_use]
     pub fn metric_values(
         mut self,
@@ -749,6 +935,13 @@ impl EmfBuilder {
         counts: Option<Vec<f64>>,
     ) -> Self {
         let name = name.into();
+        if values
+            .iter()
+            .chain(counts.iter().flatten())
+            .any(|v| !v.is_finite())
+        {
+            self.record_non_finite(&name);
+        }
         let value = match counts {
             Some(counts) => {
                 let mut obj = Map::new();
@@ -763,37 +956,86 @@ impl EmfBuilder {
     }
 
     /// Set an arbitrary non-metric metadata member (e.g. `requestId`).
+    ///
+    /// The member may also serve as a metric or dimension value if a
+    /// directive references it — [`EmfBuilder::build`] validates its shape
+    /// either way, so an unusable value (e.g. `null` referenced as a metric)
+    /// is rejected at build time rather than surviving to [`parse`]. The
+    /// reserved key `_aws` is rejected by `build` with
+    /// [`EmfError::ReservedMemberName`].
     #[must_use]
     pub fn metadata(mut self, key: impl Into<String>, value: Value) -> Self {
         self.members.insert(key.into(), value);
         self
     }
 
+    /// Record the first metric member that received a non-finite value.
+    fn record_non_finite(&mut self, name: &str) {
+        if self.non_finite_metric.is_none() {
+            self.non_finite_metric = Some(name.to_string());
+        }
+    }
+
     /// Build the EMF document as a [`serde_json::Value`].
+    ///
+    /// Validates the same invariants [`parse`] enforces — every directive
+    /// reference resolves to a member AND that member has a usable shape
+    /// (via the same validators `parse` uses) — plus two builder-only rules:
+    /// no metric member may have received a non-finite value, and the member
+    /// map may not contain the reserved key `_aws` (which this method writes
+    /// itself). A built document therefore always round-trips through
+    /// [`parse`].
     ///
     /// # Errors
     ///
-    /// Returns [`EmfError::UnsetMember`] if a directive references a metric or
-    /// dimension that was never supplied, so a built document is always a valid
-    /// EMF document that round-trips through [`parse`].
+    /// - [`EmfError::NonFiniteMetricValue`] if any metric setter was given a
+    ///   `NaN`/`±Inf` (sticky — see [`EmfBuilder`]'s field docs).
+    /// - [`EmfError::ReservedMemberName`] if a member is named `_aws`.
+    /// - [`EmfError::UnsetMember`] if a directive references a metric or
+    ///   dimension that was never supplied.
+    /// - [`EmfError::BadMetricValue`] / [`EmfError::CountsLengthMismatch`] /
+    ///   [`EmfError::BadDimensionValue`] if a referenced member (typically
+    ///   one injected via [`EmfBuilder::metadata`]) has a shape [`parse`]
+    ///   would reject.
     pub fn build(&self) -> Result<Value, EmfError> {
+        if let Some(name) = &self.non_finite_metric {
+            return Err(EmfError::NonFiniteMetricValue { name: name.clone() });
+        }
+        if self.members.contains_key(AWS_KEY) {
+            return Err(EmfError::ReservedMemberName);
+        }
+
+        // Same memoization rationale as `parse`: shape validation is
+        // type-only but O(len) for arrays, and the same member is often
+        // referenced from many directives / dimension sets.
+        let mut validated_metrics: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        let mut validated_dimensions: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
         for directive in &self.directives {
             for metric in &directive.metrics {
-                if !self.members.contains_key(&metric.name) {
-                    return Err(EmfError::UnsetMember {
-                        kind: "metric",
-                        name: metric.name.clone(),
-                    });
+                if !validated_metrics.insert(metric.name.as_str()) {
+                    continue;
                 }
+                let value =
+                    self.members
+                        .get(&metric.name)
+                        .ok_or_else(|| EmfError::UnsetMember {
+                            kind: "metric",
+                            name: metric.name.clone(),
+                        })?;
+                validate_metric_value(&metric.name, value)?;
             }
             for set in &directive.dimension_sets {
                 for key in set {
-                    if !self.members.contains_key(key) {
-                        return Err(EmfError::UnsetMember {
-                            kind: "dimension",
-                            name: key.clone(),
-                        });
+                    if !validated_dimensions.insert(key.as_str()) {
+                        continue;
                     }
+                    let value = self.members.get(key).ok_or_else(|| EmfError::UnsetMember {
+                        kind: "dimension",
+                        name: key.clone(),
+                    })?;
+                    validate_dimension_value(key, value)?;
                 }
             }
         }
@@ -829,6 +1071,13 @@ impl EmfBuilder {
 
 /// Build a JSON number from an `f64`, falling back to `0` for non-finite input
 /// (JSON has no representation for NaN/±Inf).
+///
+/// The `0` fallback is unreachable in practice: every builder path that
+/// accepts an `f64` records non-finite input via
+/// `EmfBuilder::record_non_finite`, and `build()` then refuses to emit
+/// ([`EmfError::NonFiniteMetricValue`]) before serialization runs. It is kept
+/// as defence in depth so a future call site that forgets the recording step
+/// degrades to a wrong number rather than a panic.
 fn json_number(v: f64) -> Value {
     serde_json::Number::from_f64(v).map_or(Value::Number(0.into()), Value::Number)
 }
@@ -1256,6 +1505,7 @@ mod tests {
                 }],
             }],
             members: Map::new(),
+            non_finite_metric: None,
         }
         .dimension("d", "v")
         .metric_values("x", big_values, None)
@@ -1297,6 +1547,7 @@ mod tests {
                 }],
             }],
             members: Map::new(),
+            non_finite_metric: None,
         }
         .dimension("d", "v")
         .metric_value("x", 1.0)
@@ -1550,6 +1801,7 @@ mod tests {
                 }],
             }],
             members: Map::new(),
+            non_finite_metric: None,
         }
         .dimension("d", "v")
         .metric_values("x", big_values, None)
@@ -1560,5 +1812,410 @@ mod tests {
         assert_eq!(doc.expansion_estimate(), (2_000, 4_000_000));
         // Rejected with a tight value bound, before any 4M-element allocation.
         assert!(doc.samples_bounded(2_000, 1).is_err());
+    }
+
+    // ---- Finding 1: metadata (string) byte amplification --------------------
+
+    /// One scalar metric fanned out over `sets` copies of a single-dimension
+    /// set whose member value is `value_len` bytes long: tiny on the
+    /// (samples, values) axes, huge on the cloned-string axis.
+    fn string_amplifying_doc(sets: usize, value_len: usize) -> EmfDocument {
+        let dimension_sets: Vec<Vec<String>> =
+            std::iter::repeat_n(vec!["d".to_string()], sets).collect();
+        let json = serde_json::json!({
+            "_aws": {
+                "Timestamp": 1_i64,
+                "CloudWatchMetrics": [{
+                    "Namespace": "A",
+                    "Dimensions": dimension_sets,
+                    "Metrics": [{ "Name": "x" }],
+                }],
+            },
+            "d": "v".repeat(value_len),
+            "x": 5.0,
+        });
+        parse(&serde_json::to_vec(&json).unwrap()).unwrap()
+    }
+
+    /// Total string content bytes `samples()` actually cloned for one sample.
+    fn cloned_metadata_bytes(s: &EmfSample) -> usize {
+        s.namespace.len()
+            + s.metric_name.len()
+            + s.unit.as_deref().map_or(0, str::len)
+            + s.dimensions
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+    }
+
+    #[test]
+    fn samples_bounded_alone_does_not_bound_metadata_bytes() {
+        // Gap demonstration (this test passes both before and after the fix —
+        // it documents WHY `samples_bounded_bytes` exists): 64 samples / 64
+        // values sail through generous length-only caps, yet `samples()`
+        // clones ~6.4 MB of dimension-value strings.
+        let doc = string_amplifying_doc(64, 100_000);
+        let samples = doc.samples_bounded(4_096, 65_536).unwrap();
+        let cloned: usize = samples.iter().map(cloned_metadata_bytes).sum();
+        // Per sample: "A" (1) + "x" (1) + no unit + "d" (1) + 100_000.
+        assert_eq!(cloned, 64 * 100_003);
+        assert!(
+            cloned > 1 << 20,
+            "string amplification passes the length-only caps: {cloned} bytes cloned"
+        );
+    }
+
+    #[test]
+    fn samples_bounded_bytes_rejects_string_amplifying_doc_pre_materialization() {
+        let doc = string_amplifying_doc(64, 100_000);
+        // Length caps pass (64 samples, 64 values); the byte cap must trip.
+        let err = doc
+            .samples_bounded_bytes(4_096, 65_536, 1 << 20)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::MetadataTooLarge {
+                    metadata_bytes: 6_400_192,
+                    max_metadata_bytes: 1_048_576,
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn samples_bounded_bytes_happy_path_matches_samples() {
+        let doc = parse(CANONICAL.as_bytes()).unwrap();
+        let out = doc.samples_bounded_bytes(1_000, 1_000, 1 << 20).unwrap();
+        assert_eq!(out, doc.samples());
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn samples_bounded_bytes_boundary_exact_cap_accepted_one_under_rejected() {
+        // Pins the strict-inequality boundary on ALL THREE caps: a cap set
+        // exactly at the estimate must accept (`>` — a `>=` mutation rejects
+        // here), and one under must reject with the matching variant.
+        let doc = parse(CANONICAL.as_bytes()).unwrap();
+        let (samples_est, values_est) = doc.expansion_estimate();
+        assert_eq!((samples_est, values_est), (2, 2));
+        let bytes_est: usize = doc.samples().iter().map(cloned_metadata_bytes).sum();
+
+        // All three caps exactly at the estimates: accepted, identical to
+        // samples().
+        assert_eq!(
+            doc.samples_bounded_bytes(samples_est, values_est, bytes_est)
+                .unwrap(),
+            doc.samples()
+        );
+
+        // One under the SAMPLE cap: ExpansionTooLarge on the samples axis.
+        let err = doc
+            .samples_bounded_bytes(samples_est - 1, values_est, bytes_est)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::ExpansionTooLarge { samples, max_samples, .. }
+                    if samples == samples_est && max_samples == samples_est - 1
+            ),
+            "got {err:?}"
+        );
+
+        // One under the VALUE cap: ExpansionTooLarge on the values axis.
+        let err = doc
+            .samples_bounded_bytes(samples_est, values_est - 1, bytes_est)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::ExpansionTooLarge { values, max_values, .. }
+                    if values == values_est && max_values == values_est - 1
+            ),
+            "got {err:?}"
+        );
+
+        // One under the METADATA byte cap: rejected with the exact estimate.
+        let err = doc
+            .samples_bounded_bytes(samples_est, values_est, bytes_est - 1)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::MetadataTooLarge { metadata_bytes, max_metadata_bytes }
+                    if metadata_bytes == bytes_est && max_metadata_bytes == bytes_est - 1
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn samples_bounded_bytes_sample_and_value_overruns_stay_expansion_too_large() {
+        let doc = string_amplifying_doc(64, 10);
+        // Sample cap trips first → ExpansionTooLarge, not MetadataTooLarge,
+        // even with a zero byte budget.
+        let err = doc.samples_bounded_bytes(1, 65_536, 0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::ExpansionTooLarge {
+                    samples: 64,
+                    max_samples: 1,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        // Value cap trips → same.
+        let err = doc.samples_bounded_bytes(4_096, 1, 0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::ExpansionTooLarge {
+                    values: 64,
+                    max_values: 1,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn samples_bounded_bytes_missing_or_nonstring_dimension_contributes_zero() {
+        // Hand-built doc (parse() would reject it): dimension `ghost` has no
+        // member, `num` resolves to a number. `samples()` skips both pairs
+        // entirely (no key clone either), so the 0-byte contribution is exact
+        // — the tightest cap that fits namespace + metric name must accept.
+        let mut members = Map::new();
+        members.insert("x".into(), Value::from(1.0));
+        members.insert("num".into(), Value::from(7));
+        let doc = EmfDocument {
+            timestamp: 1,
+            directives: vec![MetricDirective {
+                namespace: "A".into(),
+                dimension_sets: vec![vec!["ghost".into(), "num".into()]],
+                metrics: vec![MetricDefinition {
+                    name: "x".into(),
+                    unit: None,
+                    storage_resolution: None,
+                }],
+            }],
+            members,
+        };
+        // Estimate: "A" (1) + "x" (1) + 0 dims = 2 bytes.
+        let samples = doc.samples_bounded_bytes(10, 10, 2).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].dimensions.is_empty());
+    }
+
+    // ---- Finding 2: non-finite metric values in the builder -----------------
+
+    fn simple_directive(metric: &str) -> MetricDirective {
+        MetricDirective {
+            namespace: "A".into(),
+            dimension_sets: vec![vec![]],
+            metrics: vec![MetricDefinition {
+                name: metric.into(),
+                unit: None,
+                storage_resolution: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn builder_rejects_non_finite_scalar_metric() {
+        let err = EmfBuilder::new(1)
+            .metric_directive(simple_directive("x"))
+            .metric_value("x", f64::NAN)
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, EmfError::NonFiniteMetricValue { ref name } if name == "x"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn builder_rejects_non_finite_in_values_and_counts_arrays() {
+        // Infinity inside a Values array.
+        let err = EmfBuilder::new(1)
+            .metric_directive(simple_directive("x"))
+            .metric_values("x", vec![1.0, f64::INFINITY], None)
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, EmfError::NonFiniteMetricValue { ref name } if name == "x"),
+            "got {err:?}"
+        );
+        // NaN inside a Counts array.
+        let err = EmfBuilder::new(1)
+            .metric_directive(simple_directive("x"))
+            .metric_values("x", vec![1.0], Some(vec![f64::NAN]))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, EmfError::NonFiniteMetricValue { ref name } if name == "x"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn builder_non_finite_records_first_offender_and_propagates_to_serializers() {
+        // No directive needed: the poison check runs before reference checks.
+        let b = EmfBuilder::new(1)
+            .metric_value("first", f64::NEG_INFINITY)
+            .metric_value("second", f64::NAN);
+        let err = b.build().unwrap_err();
+        assert!(
+            matches!(err, EmfError::NonFiniteMetricValue { ref name } if name == "first"),
+            "got {err:?}"
+        );
+        assert!(b.to_string().is_err());
+        assert!(b.to_vec().is_err());
+    }
+
+    #[test]
+    fn builder_non_finite_rejection_is_sticky_across_overwrite() {
+        // Overwriting the poisoned member with a finite value does not clear
+        // the rejection (documented limitation): construct a fresh builder.
+        let err = EmfBuilder::new(1)
+            .metric_value("x", f64::NAN)
+            .metric_value("x", 1.0)
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, EmfError::NonFiniteMetricValue { ref name } if name == "x"),
+            "got {err:?}"
+        );
+    }
+
+    // ---- Finding 3: build() round-trip contract (shape + reserved `_aws`) ---
+
+    #[test]
+    fn builder_rejects_null_metadata_referenced_as_metric() {
+        // (a) member exists but has an invalid metric shape: an
+        // existence-only check builds Ok, then parse() rejects the output —
+        // violating build()'s round-trip contract.
+        let err = EmfBuilder::new(1)
+            .metric_directive(simple_directive("m"))
+            .metadata("m", Value::Null)
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, EmfError::BadMetricValue { ref name } if name == "m"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn builder_rejects_bad_dimension_shape() {
+        let err = EmfBuilder::new(1)
+            .metric_directive(MetricDirective {
+                namespace: "A".into(),
+                dimension_sets: vec![vec!["d".into()]],
+                metrics: vec![],
+            })
+            .metadata("d", serde_json::json!(42))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, EmfError::BadDimensionValue { ref name } if name == "d"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn builder_rejects_counts_length_mismatch_via_metadata() {
+        let err = EmfBuilder::new(1)
+            .metric_directive(simple_directive("h"))
+            .metadata("h", serde_json::json!({"Values": [1, 2], "Counts": [1]}))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::CountsLengthMismatch { ref name, values: 2, counts: 1 } if name == "h"
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn builder_rejects_counts_length_mismatch_via_metric_values() {
+        // Same hole through the first-class API: `metric_values` accepts a
+        // counts array of the wrong length infallibly; build() must catch it
+        // (pre-fix this built Ok and only parse() rejected the output).
+        let err = EmfBuilder::new(1)
+            .metric_directive(simple_directive("h"))
+            .metric_values("h", vec![1.0], Some(vec![1.0, 2.0]))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmfError::CountsLengthMismatch { ref name, values: 1, counts: 2 } if name == "h"
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn builder_accepts_valid_metric_supplied_via_metadata() {
+        // Shape validation must not over-reject: a metadata-supplied member
+        // with a valid metric shape still builds and round-trips.
+        let bytes = EmfBuilder::new(1)
+            .metric_directive(simple_directive("m"))
+            .metadata("m", serde_json::json!([1.0, 2.0]))
+            .to_vec()
+            .unwrap();
+        let doc = parse(&bytes).unwrap();
+        assert_eq!(doc.samples()[0].values, vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn builder_rejects_reserved_aws_member() {
+        // (b) `.metadata("_aws", ...)` was silently overwritten by the real
+        // metadata block at build time.
+        let err = EmfBuilder::new(1)
+            .metadata("_aws", serde_json::json!({"anything": 1}))
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, EmfError::ReservedMemberName), "got {err:?}");
+    }
+
+    #[test]
+    fn builder_rejects_reserved_aws_member_via_any_setter() {
+        for b in [
+            EmfBuilder::new(1).dimension("_aws", "v"),
+            EmfBuilder::new(1).metric_value("_aws", 1.0),
+            EmfBuilder::new(1).metric_values("_aws", vec![1.0], None),
+        ] {
+            let err = b.build().unwrap_err();
+            assert!(matches!(err, EmfError::ReservedMemberName), "got {err:?}");
+        }
+    }
+
+    #[test]
+    fn builder_directive_metric_named_aws_is_unset_or_reserved() {
+        // A directive metric named `_aws` can never be satisfied: without a
+        // member it's UnsetMember; supplying the member trips
+        // ReservedMemberName. Either way it can no longer slip through and
+        // vanish after parse() strips `_aws`.
+        let err = EmfBuilder::new(1)
+            .metric_directive(simple_directive("_aws"))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, EmfError::UnsetMember { kind: "metric", ref name } if name == "_aws"),
+            "got {err:?}"
+        );
+        let err = EmfBuilder::new(1)
+            .metric_directive(simple_directive("_aws"))
+            .metric_value("_aws", 1.0)
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, EmfError::ReservedMemberName), "got {err:?}");
     }
 }

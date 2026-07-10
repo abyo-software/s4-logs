@@ -23,5 +23,6 @@ tracing.workspace = true
 # `metrics::counter!` exercises the installed recorder in the /metrics render
 # test; the dependency is test-only (the crate itself never records metrics).
 metrics.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `test-util` powers the paused-clock (`start_paused`) stuck-probe test.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
