@@ -51,7 +51,7 @@ use s4logs_core::chunk::ChunkConfig;
 use thiserror::Error;
 use tokio::net::TcpListener;
 
-pub use crate::auth::AuthMode;
+pub use crate::auth::{AuthMode, KeyEntry, Keyring, KeyringError};
 pub use crate::buffer::{BufferConfig, BufferError, BufferManager};
 pub use crate::forward::{CwForward, NoopCwForward, SdkCwForward};
 pub use crate::routing::{RouteAction, RoutingConfig, RoutingError};
@@ -90,8 +90,10 @@ pub struct GatewayConfig {
     /// §11.1). When set, accepted events are fsynced here before the
     /// PutLogEvents response and replayed on startup.
     pub wal_dir: Option<PathBuf>,
-    /// `--auth-mode` / `--auth-access-key` / `--auth-secret` (default
-    /// [`AuthMode::None`], DESIGN.md §11.2).
+    /// `--auth-mode` plus either the legacy single pair
+    /// (`--auth-access-key`/`--auth-secret` → [`AuthMode::sigv4_single`])
+    /// or a keyring TOML file ([`Keyring::from_toml_file`]). Default
+    /// [`AuthMode::None`] (DESIGN.md §11.2).
     pub auth: AuthMode,
     /// `--max-buffered-bytes` (default 256 MiB): cap on total uncompressed
     /// buffered bytes; beyond it the largest buffer is force-flushed, then

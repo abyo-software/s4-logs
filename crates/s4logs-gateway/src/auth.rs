@@ -1,12 +1,48 @@
 //! Opt-in SigV4 verification of incoming requests (DESIGN.md §11.2).
 //!
-//! Single-tenant static credential: the `Authorization: AWS4-HMAC-SHA256`
-//! header is decomposed, the canonical request is rebuilt from the request
-//! actually received (method, path, query, the headers the client signed,
-//! payload hash), the signing key is derived for whatever region/service the
-//! client put in its credential scope (scope enforcement is the access-key
-//! match — there is exactly one tenant), and the signature is compared in
-//! constant time (`hmac::Mac::verify_slice`).
+//! Static credential keyring: the `Authorization: AWS4-HMAC-SHA256` header
+//! is decomposed, the access key id in its credential scope selects one
+//! operator-configured [`Keyring`] entry, the canonical request is rebuilt
+//! from the request actually received (method, path, query, the headers the
+//! client signed, payload hash), the signing key is derived for whatever
+//! region/service the client put in its credential scope (scope enforcement
+//! is the access-key match), and the signature is compared in constant time
+//! (`hmac::Mac::verify_slice`).
+//!
+//! # Session tokens — honest scope
+//!
+//! The gateway **cannot validate IAM/STS-issued temporary credentials
+//! offline** — that would require calling AWS. What
+//! [`KeyEntry::session_token`] supports is an *operator-configured
+//! credential triple* (access key id, secret, session token) distributed to
+//! clients out of band. Verification rules:
+//!
+//! - **(a)** if the configured entry HAS a `session_token`, the request must
+//!   carry exactly one `x-amz-security-token` header, its value must equal
+//!   the configured token (constant-time compare, see below), and the header
+//!   must be listed in `SignedHeaders` so the signature covers it.
+//! - **(b)** if the configured entry has NO token, a request carrying
+//!   `x-amz-security-token` (any value, even non-UTF-8) is rejected — mixing
+//!   an unknown token with a static key is suspicious, and the
+//!   canonical-request reconstruction never silently includes or excludes
+//!   headers the client did not sign.
+//!
+//! # Unknown key ids, error uniformity and timing
+//!
+//! Whether an access key id exists in the keyring is not observable from the
+//! response: an unknown id is verified against a fixed dummy entry through
+//! the identical pipeline (token rules, canonicalization, full HMAC chain),
+//! and every key-dependent failure — unknown id, wrong signature, any
+//! session-token rule violation — collapses into the single
+//! `Invalid("signature mismatch")`. The dummy secret is public source code,
+//! so a signature that verifies against it is still rejected: the keyring
+//! lookup result (`known`), not the dummy comparison, is the gate.
+//! Key-independent structural failures (missing/malformed headers, malformed
+//! credential scope, clock skew) keep distinct messages — they reveal
+//! nothing about configured keys. Session-token equality maps both sides
+//! through HMAC-SHA256 under a fixed key and compares the 32-byte tags with
+//! the `subtle`-backed [`Mac::verify_slice`] — constant time in the token
+//! contents, and the fixed-width tag hides token length differences.
 //!
 //! Accepted payload hashes: the literal SHA-256 of the body, and
 //! `UNSIGNED-PAYLOAD` (`x-amz-content-sha256` header). Clock skew: the
@@ -22,11 +58,17 @@
 //! `aws-sigv4` signer appears only as a dev-dependency to generate
 //! known-answer requests for the verifier tests.
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use thiserror::Error;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -36,11 +78,221 @@ pub enum AuthMode {
     /// No verification; deploy behind TLS + a network boundary.
     #[default]
     None,
-    /// Verify every API request against this static credential pair.
-    SigV4 {
-        access_key: String,
-        secret_key: String,
+    /// Verify every API request against the operator-configured [`Keyring`].
+    SigV4 { keyring: Keyring },
+}
+
+impl AuthMode {
+    /// Single static credential pair — equivalent to the pre-keyring
+    /// `AuthMode::SigV4 { access_key, secret_key }` (CLI
+    /// `--auth-access-key`/`--auth-secret`).
+    pub fn sigv4_single(access_key: impl Into<String>, secret_key: impl Into<String>) -> Self {
+        Self::SigV4 {
+            keyring: Keyring::single(access_key, secret_key),
+        }
+    }
+}
+
+/// One operator-configured credential entry (module docs: session-token
+/// rules (a)/(b); this is *not* an IAM/STS credential — no online
+/// validation happens).
+#[derive(Clone)]
+pub struct KeyEntry {
+    pub secret_access_key: String,
+    /// When set, requests for this key must carry a matching, signed
+    /// `x-amz-security-token` header (rule (a)); when unset, any request
+    /// carrying that header is rejected (rule (b)).
+    pub session_token: Option<String>,
+}
+
+/// Redacted — a `Debug`-formatted `GatewayConfig` must never print secrets.
+impl fmt::Debug for KeyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyEntry")
+            .field("secret_access_key", &"<redacted>")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Ordered (id-sorted, deterministic) map `access_key_id` → [`KeyEntry`].
+///
+/// Built by the CLI from either the legacy single pair
+/// ([`Keyring::single`]) or a TOML file ([`Keyring::from_toml_file`]):
+///
+/// ```toml
+/// [[key]]
+/// access_key_id = "AKIAEXAMPLE"
+/// secret_access_key = "..."
+///
+/// [[key]]
+/// access_key_id = "ASIAEXAMPLE"
+/// secret_access_key = "..."
+/// session_token = "..."   # optional — module docs, rules (a)/(b)
+/// ```
+///
+/// Unknown TOML fields are rejected (`deny_unknown_fields`): a typo like
+/// `session_tokn` would otherwise silently demote a token-bearing entry to a
+/// static key, *weakening* what the operator configured.
+#[derive(Clone, Default)]
+pub struct Keyring {
+    keys: BTreeMap<String, KeyEntry>,
+}
+
+/// Key ids only — a `Debug`-formatted config must never print secrets.
+impl fmt::Debug for Keyring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keyring")
+            .field("access_key_ids", &self.keys.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Keyring construction failure (typed — the CLI maps these to usage
+/// errors).
+#[derive(Debug, Error)]
+pub enum KeyringError {
+    #[error("keyring file {path:?} unreadable")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
     },
+    #[error("keyring TOML parse failed: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("keyring has no [[key]] entries")]
+    Empty,
+    #[error("duplicate access_key_id {0:?} in keyring")]
+    DuplicateKeyId(String),
+    #[error("keyring entry {index}: {field} must be non-empty")]
+    EmptyField {
+        /// 1-based position of the offending entry.
+        index: usize,
+        field: &'static str,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyringFile {
+    #[serde(default, rename = "key")]
+    keys: Vec<KeyringFileEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyringFileEntry {
+    access_key_id: String,
+    secret_access_key: String,
+    #[serde(default)]
+    session_token: Option<String>,
+}
+
+impl Keyring {
+    /// Single static pair, no session token — the legacy
+    /// `--auth-access-key`/`--auth-secret` shape. Unvalidated, mirroring the
+    /// pre-keyring behavior exactly (an empty id simply never matches).
+    pub fn single(access_key_id: impl Into<String>, secret_access_key: impl Into<String>) -> Self {
+        Self {
+            keys: BTreeMap::from([(
+                access_key_id.into(),
+                KeyEntry {
+                    secret_access_key: secret_access_key.into(),
+                    session_token: None,
+                },
+            )]),
+        }
+    }
+
+    /// Build from explicit entries, validating: at least one entry, unique
+    /// ids, non-empty id/secret/token strings.
+    pub fn from_entries(
+        entries: impl IntoIterator<Item = (String, KeyEntry)>,
+    ) -> Result<Self, KeyringError> {
+        let mut keys = BTreeMap::new();
+        for (index, (id, entry)) in entries.into_iter().enumerate() {
+            let index = index + 1;
+            let empty = |field| KeyringError::EmptyField { index, field };
+            if id.is_empty() {
+                return Err(empty("access_key_id"));
+            }
+            if entry.secret_access_key.is_empty() {
+                return Err(empty("secret_access_key"));
+            }
+            if entry.session_token.as_deref() == Some("") {
+                return Err(empty("session_token"));
+            }
+            if keys.insert(id.clone(), entry).is_some() {
+                return Err(KeyringError::DuplicateKeyId(id));
+            }
+        }
+        if keys.is_empty() {
+            return Err(KeyringError::Empty);
+        }
+        Ok(Self { keys })
+    }
+
+    /// Parse `[[key]]` TOML (see type docs for the schema) and validate as
+    /// in [`Keyring::from_entries`].
+    pub fn from_toml_str(toml: &str) -> Result<Self, KeyringError> {
+        let file: KeyringFile = toml::from_str(toml)?;
+        Self::from_entries(file.keys.into_iter().map(|k| {
+            (
+                k.access_key_id,
+                KeyEntry {
+                    secret_access_key: k.secret_access_key,
+                    session_token: k.session_token,
+                },
+            )
+        }))
+    }
+
+    /// Read + parse a keyring TOML file (the CLI calls this with
+    /// `--auth-keyring <path>`). If the file's unix mode has group/other
+    /// read bits a `tracing` warning is emitted — secrets should be
+    /// `chmod 600` — but loading does not fail hard.
+    pub fn from_toml_file(path: &Path) -> Result<Self, KeyringError> {
+        let text = std::fs::read_to_string(path).map_err(|source| KeyringError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mode = meta.permissions().mode();
+                if mode_is_group_or_other_readable(mode) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        mode = format!("{:04o}", mode & 0o7777),
+                        "keyring file is readable by group/other; chmod 600 recommended"
+                    );
+                }
+            }
+        }
+        Self::from_toml_str(&text)
+    }
+
+    pub fn get(&self, access_key_id: &str) -> Option<&KeyEntry> {
+        self.keys.get(access_key_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+/// Unix mode has group- or other-read bits set (0o044).
+#[cfg(unix)]
+fn mode_is_group_or_other_readable(mode: u32) -> bool {
+    mode & 0o044 != 0
 }
 
 /// Maximum tolerated |server time − x-amz-date|.
@@ -48,6 +300,11 @@ pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(15 * 60);
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
+const TOKEN_HEADER: &str = "x-amz-security-token";
+/// Secret for the unknown-key-id dummy verification (module docs). Public
+/// source code — a signature that verifies against it is still rejected via
+/// the `known` flag in [`verify`]; this only equalizes the work performed.
+const DUMMY_SECRET: &str = "s4logs-dummy-secret-for-unknown-key-ids";
 
 /// Verification failure, mapped to the wire by `handlers`.
 #[derive(Debug, PartialEq, Eq)]
@@ -73,25 +330,17 @@ pub struct RequestView<'a> {
     pub body: &'a [u8],
 }
 
-/// Verify one request against the static credential.
+/// Verify one request against the configured keyring.
 ///
 /// `pub` + `#[doc(hidden)]` for the fuzz target only — see [`RequestView`].
 #[doc(hidden)]
-pub fn verify(
-    access_key: &str,
-    secret_key: &str,
-    req: &RequestView<'_>,
-    now: SystemTime,
-) -> Result<(), AuthError> {
+pub fn verify(keyring: &Keyring, req: &RequestView<'_>, now: SystemTime) -> Result<(), AuthError> {
     let authorization = req
         .headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .ok_or(AuthError::MissingToken)?;
     let parsed = parse_authorization(authorization)?;
-    if parsed.access_key != access_key {
-        return Err(AuthError::Invalid("unknown access key id"));
-    }
 
     let amz_date = req
         .headers
@@ -111,6 +360,25 @@ pub fn verify(
         return Err(AuthError::Invalid("credential scope date mismatch"));
     }
 
+    // Keyring lookup. Unknown id → fixed dummy entry: the identical
+    // token-rule + canonicalization + HMAC-chain work runs and the error is
+    // byte-identical to a wrong signature, so neither the response nor (to
+    // first order) the timing reveals whether the id exists. `known` is the
+    // real gate — the dummy secret is public source, so even a signature
+    // that verifies against it must be rejected.
+    static DUMMY_ENTRY: LazyLock<KeyEntry> = LazyLock::new(|| KeyEntry {
+        secret_access_key: DUMMY_SECRET.to_owned(),
+        session_token: None,
+    });
+    let (entry, known) = match keyring.get(parsed.access_key) {
+        Some(entry) => (entry, true),
+        None => (&*DUMMY_ENTRY, false),
+    };
+
+    // Session-token rules (a)/(b) — evaluated but NOT short-circuited, so a
+    // token failure performs the same signature work as a token success.
+    let token_ok = token_rules_ok(entry, req.headers, &parsed.signed_headers);
+
     let canonical = canonical_request(req, &parsed.signed_headers)?;
     let string_to_sign = format!(
         "{ALGORITHM}\n{amz_date}\n{}/{}/{}/aws4_request\n{}",
@@ -120,9 +388,9 @@ pub fn verify(
         hex::encode(Sha256::digest(canonical.as_bytes()))
     );
     // Signing key derived for the region/service the client chose — accepted
-    // as-is (single-tenant static key; module docs).
+    // as-is (static keyring; scope enforcement is the access-key match).
     let mut key = hmac256(
-        format!("AWS4{secret_key}").as_bytes(),
+        format!("AWS4{}", entry.secret_access_key).as_bytes(),
         parsed.scope_date.as_bytes(),
     );
     for part in [parsed.scope_region, parsed.scope_service, "aws4_request"] {
@@ -133,8 +401,67 @@ pub fn verify(
     let mut mac = mac256(&key);
     mac.update(string_to_sign.as_bytes());
     // Constant-time comparison via the `subtle`-backed MAC verifier.
-    mac.verify_slice(&provided)
-        .map_err(|_| AuthError::Invalid("signature mismatch"))
+    let signature_ok = mac.verify_slice(&provided).is_ok();
+    if known && token_ok && signature_ok {
+        Ok(())
+    } else {
+        // Unified verdict for every key-dependent failure (module docs).
+        Err(AuthError::Invalid("signature mismatch"))
+    }
+}
+
+/// Session-token rules (a)/(b) from the module docs. Returns a bool so the
+/// caller folds it into the uniform "signature mismatch" verdict without
+/// skipping the signature work.
+fn token_rules_ok(entry: &KeyEntry, headers: &HeaderMap, signed_headers: &[String]) -> bool {
+    let mut values = headers.get_all(TOKEN_HEADER).iter();
+    let first = values.next();
+    let duplicated = values.next().is_some();
+    match (&entry.session_token, first) {
+        // No token configured, none sent: plain static-key verification.
+        (None, None) => true,
+        // Rule (b): static key + any token header (even non-UTF-8). Burn the
+        // same token HMAC a token-bearing entry would (black_box so the
+        // padding cannot be optimized out), so whether the key id resolves
+        // to a token entry (or exists at all — the dummy entry has no token)
+        // is not distinguishable by the work done on this path.
+        (None, Some(value)) => {
+            std::hint::black_box(
+                value
+                    .to_str()
+                    .is_ok_and(|provided| constant_time_token_eq(DUMMY_SECRET, provided)),
+            );
+            false
+        }
+        // Rule (a): configured token absent from the request.
+        (Some(_), None) => false,
+        (Some(configured), Some(value)) => {
+            // Evaluate every component eagerly — no short-circuit — so a
+            // duplicated or unsigned token header does the same token-HMAC
+            // work as the happy path (mirrors the rule-(b) padding above).
+            let not_duplicated = !duplicated;
+            let signed = signed_headers.iter().any(|h| h == TOKEN_HEADER);
+            let token_matches = std::hint::black_box(
+                value
+                    .to_str()
+                    .is_ok_and(|provided| constant_time_token_eq(configured, provided)),
+            );
+            not_duplicated & signed & token_matches
+        }
+    }
+}
+
+/// Constant-time string equality: both sides are mapped through HMAC-SHA256
+/// under a fixed key and the 32-byte tags are compared with the
+/// `subtle`-backed [`Mac::verify_slice`]. The fixed-width tag also hides
+/// length differences between the two tokens. (No direct `subtle`
+/// dependency needed — `hmac` already provides the constant-time verifier.)
+fn constant_time_token_eq(configured: &str, provided: &str) -> bool {
+    const EQ_KEY: &[u8] = b"s4logs-session-token-eq";
+    let expected = hmac256(EQ_KEY, configured.as_bytes());
+    let mut mac = mac256(EQ_KEY);
+    mac.update(provided.as_bytes());
+    mac.verify_slice(&expected).is_ok()
 }
 
 struct ParsedAuthorization<'a> {
@@ -203,6 +530,13 @@ fn parse_authorization(header: &str) -> Result<ParsedAuthorization<'_>, AuthErro
 }
 
 /// Rebuild the SigV4 canonical request from what was actually received.
+///
+/// Canonical headers are built *generically* from the `SignedHeaders` list —
+/// whatever the client signed (including `x-amz-security-token`) is included
+/// with its received value; headers the client did not sign are never
+/// included. The session-token rules in [`token_rules_ok`] sit on top of
+/// this: they force the token header to be signed (rule (a)) or absent
+/// (rule (b)), so the reconstruction never has to guess.
 fn canonical_request(
     req: &RequestView<'_>,
     signed_headers: &[String],
@@ -337,6 +671,7 @@ mod tests {
     const AKID: &str = "AKIDEXAMPLE";
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
     const DOC_SIGNATURE: &str = "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7";
+    const TOKEN: &str = "IQoJb3JpZ2luX2VjEXAMPLESESSIONTOKEN/abc+def=";
 
     fn doc_headers(signature: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -371,14 +706,116 @@ mod tests {
         }
     }
 
+    fn doc_keyring() -> Keyring {
+        Keyring::single(AKID, SECRET)
+    }
+
+    fn entry(secret: &str, token: Option<&str>) -> KeyEntry {
+        KeyEntry {
+            secret_access_key: secret.to_owned(),
+            session_token: token.map(str::to_owned),
+        }
+    }
+
+    fn keyring_of(entries: &[(&str, &str, Option<&str>)]) -> Keyring {
+        Keyring::from_entries(
+            entries
+                .iter()
+                .map(|(id, sk, tok)| ((*id).to_owned(), entry(sk, *tok))),
+        )
+        .unwrap()
+    }
+
     fn doc_verify(headers: &HeaderMap, now: SystemTime) -> Result<(), AuthError> {
         verify(
-            AKID,
-            SECRET,
+            &doc_keyring(),
             &doc_view(headers, "Action=ListUsers&Version=2010-05-08"),
             now,
         )
     }
+
+    // ------------------------------------------------- hand-signing helper
+
+    /// Sign with the same primitives the verifier uses — for vectors the
+    /// official signer cannot produce (dummy-secret, unsigned-token,
+    /// token-mismatch). The doc known-answer vector above and the
+    /// `aws-sigv4`-signed integration tests anchor against references.
+    fn hand_sign_authorization(
+        access_key: &str,
+        secret: &str,
+        view: &RequestView<'_>,
+        amz_date: &str,
+        signed_headers: &[&str],
+    ) -> String {
+        let sh: Vec<String> = signed_headers.iter().map(|s| (*s).to_owned()).collect();
+        let canonical = canonical_request(view, &sh).unwrap();
+        let scope_date = &amz_date[..8];
+        let string_to_sign = format!(
+            "{ALGORITHM}\n{amz_date}\n{scope_date}/us-east-1/iam/aws4_request\n{}",
+            hex::encode(Sha256::digest(canonical.as_bytes()))
+        );
+        let mut key = hmac256(format!("AWS4{secret}").as_bytes(), scope_date.as_bytes());
+        for part in ["us-east-1", "iam", "aws4_request"] {
+            key = hmac256(&key, part.as_bytes());
+        }
+        format!(
+            "{ALGORITHM} Credential={access_key}/{scope_date}/us-east-1/iam/aws4_request, \
+             SignedHeaders={}, Signature={}",
+            signed_headers.join(";"),
+            hex::encode(hmac256(&key, string_to_sign.as_bytes()))
+        )
+    }
+
+    /// `GET /` headers hand-signed as `access_key`/`secret`, optionally
+    /// carrying `x-amz-security-token` (and optionally signing it).
+    fn hand_signed_headers(
+        access_key: &str,
+        secret: &str,
+        token_header: Option<&str>,
+        sign_token: bool,
+    ) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("iam.amazonaws.com"));
+        h.insert("x-amz-date", HeaderValue::from_static("20150830T123600Z"));
+        if let Some(t) = token_header {
+            h.insert(TOKEN_HEADER, HeaderValue::from_str(t).unwrap());
+        }
+        let mut signed = vec!["host", "x-amz-date"];
+        if sign_token {
+            signed.push(TOKEN_HEADER);
+        }
+        signed.sort_unstable();
+        let auth = {
+            let view = RequestView {
+                method: "GET",
+                path: "/",
+                query: None,
+                headers: &h,
+                body: b"",
+            };
+            hand_sign_authorization(access_key, secret, &view, "20150830T123600Z", &signed)
+        };
+        h.insert("authorization", HeaderValue::from_str(&auth).unwrap());
+        h
+    }
+
+    fn verify_hand(keyring: &Keyring, headers: &HeaderMap) -> Result<(), AuthError> {
+        verify(
+            keyring,
+            &RequestView {
+                method: "GET",
+                path: "/",
+                query: None,
+                headers,
+                body: b"",
+            },
+            doc_now(),
+        )
+    }
+
+    const MISMATCH: Result<(), AuthError> = Err(AuthError::Invalid("signature mismatch"));
+
+    // -------------------------------------------------- existing behaviors
 
     #[test]
     fn aws_docs_known_answer_vector_verifies() {
@@ -386,39 +823,28 @@ mod tests {
     }
 
     #[test]
+    fn hand_signer_round_trips() {
+        // Guards the hand-signing helper itself: what it signs, we accept.
+        let headers = hand_signed_headers(AKID, SECRET, None, false);
+        verify_hand(&doc_keyring(), &headers).unwrap();
+    }
+
+    #[test]
     fn tampered_signature_rejected() {
         let mut bad = DOC_SIGNATURE.to_owned();
         bad.replace_range(..1, "6");
-        assert_eq!(
-            doc_verify(&doc_headers(&bad), doc_now()),
-            Err(AuthError::Invalid("signature mismatch"))
-        );
+        assert_eq!(doc_verify(&doc_headers(&bad), doc_now()), MISMATCH);
     }
 
     #[test]
     fn tampered_query_rejected() {
         let headers = doc_headers(DOC_SIGNATURE);
         let res = verify(
-            AKID,
-            SECRET,
+            &doc_keyring(),
             &doc_view(&headers, "Action=DeleteUsers&Version=2010-05-08"),
             doc_now(),
         );
-        assert_eq!(res, Err(AuthError::Invalid("signature mismatch")));
-    }
-
-    #[test]
-    fn wrong_access_key_rejected() {
-        let headers = doc_headers(DOC_SIGNATURE);
-        assert_eq!(
-            verify(
-                "AKIDOTHER",
-                SECRET,
-                &doc_view(&headers, "Action=ListUsers&Version=2010-05-08"),
-                doc_now(),
-            ),
-            Err(AuthError::Invalid("unknown access key id"))
-        );
+        assert_eq!(res, MISMATCH);
     }
 
     #[test]
@@ -470,5 +896,279 @@ mod tests {
     #[test]
     fn header_value_normalization_collapses_spaces() {
         assert_eq!(normalize_header_value("  a   b\t c  "), "a b c");
+    }
+
+    // ------------------------------------------------------------ keyring
+
+    #[test]
+    fn multi_key_lookup_selects_matching_entry() {
+        let keyring = keyring_of(&[("AKIDOTHER", "other-secret", None), (AKID, SECRET, None)]);
+        // Doc vector still verifies with a second key present…
+        verify(
+            &keyring,
+            &doc_view(
+                &doc_headers(DOC_SIGNATURE),
+                "Action=ListUsers&Version=2010-05-08",
+            ),
+            doc_now(),
+        )
+        .unwrap();
+        // …and the second key verifies its own signature.
+        let headers = hand_signed_headers("AKIDOTHER", "other-secret", None, false);
+        verify_hand(&keyring, &headers).unwrap();
+    }
+
+    #[test]
+    fn unknown_key_id_error_identical_to_bad_signature() {
+        // Same request, keyring without the id: exact same error as a wrong
+        // signature — key existence must not be observable.
+        let keyring = keyring_of(&[("AKIDOTHER", SECRET, None)]);
+        let res = verify(
+            &keyring,
+            &doc_view(
+                &doc_headers(DOC_SIGNATURE),
+                "Action=ListUsers&Version=2010-05-08",
+            ),
+            doc_now(),
+        );
+        assert_eq!(res, MISMATCH);
+        let mut bad = DOC_SIGNATURE.to_owned();
+        bad.replace_range(..1, "6");
+        assert_eq!(doc_verify(&doc_headers(&bad), doc_now()), res);
+    }
+
+    #[test]
+    fn unknown_key_id_signed_with_dummy_secret_still_rejected() {
+        // The dummy secret is public source; signing with it must not grant
+        // access under an unknown key id (the `known` flag is the gate).
+        let headers = hand_signed_headers("AKIDNOSUCHKEY", DUMMY_SECRET, None, false);
+        assert_eq!(verify_hand(&doc_keyring(), &headers), MISMATCH);
+    }
+
+    // ---------------------------------------------- session token rule (a)
+
+    #[test]
+    fn token_configured_but_missing_rejected() {
+        // Perfectly signed request (doc vector), but the entry requires a
+        // session token the request does not carry.
+        let keyring = keyring_of(&[(AKID, SECRET, Some(TOKEN))]);
+        let res = verify(
+            &keyring,
+            &doc_view(
+                &doc_headers(DOC_SIGNATURE),
+                "Action=ListUsers&Version=2010-05-08",
+            ),
+            doc_now(),
+        );
+        assert_eq!(res, MISMATCH);
+    }
+
+    #[test]
+    fn token_mismatch_rejected() {
+        // Token header present and signed, but not the configured one.
+        let keyring = keyring_of(&[(AKID, SECRET, Some(TOKEN))]);
+        let headers = hand_signed_headers(AKID, SECRET, Some("wrong-token"), true);
+        assert_eq!(verify_hand(&keyring, &headers), MISMATCH);
+    }
+
+    #[test]
+    fn token_present_but_not_signed_rejected() {
+        // Correct token value, but the header is not in SignedHeaders — the
+        // signature does not cover it, so rule (a) rejects.
+        let keyring = keyring_of(&[(AKID, SECRET, Some(TOKEN))]);
+        let headers = hand_signed_headers(AKID, SECRET, Some(TOKEN), false);
+        assert_eq!(verify_hand(&keyring, &headers), MISMATCH);
+    }
+
+    #[test]
+    fn token_signed_and_matching_accepted() {
+        let keyring = keyring_of(&[(AKID, SECRET, Some(TOKEN))]);
+        let headers = hand_signed_headers(AKID, SECRET, Some(TOKEN), true);
+        verify_hand(&keyring, &headers).unwrap();
+    }
+
+    #[test]
+    fn token_swap_after_signing_breaks_signature() {
+        // Signed with a different token value, then the header is swapped to
+        // the configured one: the token rule passes but the signature
+        // (which covers the header) must break — proves the token header
+        // flows through the canonical reconstruction.
+        let keyring = keyring_of(&[(AKID, SECRET, Some(TOKEN))]);
+        let mut headers = hand_signed_headers(AKID, SECRET, Some("other-token"), true);
+        headers.insert(TOKEN_HEADER, HeaderValue::from_str(TOKEN).unwrap());
+        assert_eq!(verify_hand(&keyring, &headers), MISMATCH);
+    }
+
+    #[test]
+    fn duplicated_token_header_rejected() {
+        let keyring = keyring_of(&[(AKID, SECRET, Some(TOKEN))]);
+        let mut headers = hand_signed_headers(AKID, SECRET, Some(TOKEN), true);
+        headers.append(TOKEN_HEADER, HeaderValue::from_str(TOKEN).unwrap());
+        assert_eq!(verify_hand(&keyring, &headers), MISMATCH);
+    }
+
+    // ---------------------------------------------- session token rule (b)
+
+    #[test]
+    fn static_entry_rejects_token_bearing_request() {
+        // Entry without a token: a request carrying x-amz-security-token is
+        // rejected even when the token header is signed and the signature is
+        // otherwise valid.
+        let headers = hand_signed_headers(AKID, SECRET, Some(TOKEN), true);
+        assert_eq!(verify_hand(&doc_keyring(), &headers), MISMATCH);
+        // …and also when it is unsigned.
+        let headers = hand_signed_headers(AKID, SECRET, Some(TOKEN), false);
+        assert_eq!(verify_hand(&doc_keyring(), &headers), MISMATCH);
+    }
+
+    #[test]
+    fn static_entry_rejects_non_utf8_token_header() {
+        // Presence, not decodability, drives rule (b).
+        let mut headers = doc_headers(DOC_SIGNATURE);
+        headers.insert(TOKEN_HEADER, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(doc_verify(&headers, doc_now()), MISMATCH);
+    }
+
+    #[test]
+    fn constant_time_token_eq_semantics() {
+        assert!(constant_time_token_eq("abc", "abc"));
+        assert!(!constant_time_token_eq("abc", "abd"));
+        assert!(!constant_time_token_eq("abc", "abcd"));
+        assert!(!constant_time_token_eq("", "abc"));
+        assert!(constant_time_token_eq("", ""));
+    }
+
+    // ----------------------------------------------------- keyring config
+
+    #[test]
+    fn keyring_from_toml_parses_entries_and_tokens() {
+        let keyring = Keyring::from_toml_str(
+            r#"
+            [[key]]
+            access_key_id = "AKIAONE"
+            secret_access_key = "s1"
+
+            [[key]]
+            access_key_id = "ASIATWO"
+            secret_access_key = "s2"
+            session_token = "tok2"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(keyring.len(), 2);
+        assert!(!keyring.is_empty());
+        let one = keyring.get("AKIAONE").unwrap();
+        assert_eq!(one.secret_access_key, "s1");
+        assert_eq!(one.session_token, None);
+        let two = keyring.get("ASIATWO").unwrap();
+        assert_eq!(two.secret_access_key, "s2");
+        assert_eq!(two.session_token.as_deref(), Some("tok2"));
+        assert!(keyring.get("AKIAUNKNOWN").is_none());
+    }
+
+    #[test]
+    fn keyring_toml_duplicate_id_rejected() {
+        let res = Keyring::from_toml_str(
+            r#"
+            [[key]]
+            access_key_id = "AKIAONE"
+            secret_access_key = "s1"
+
+            [[key]]
+            access_key_id = "AKIAONE"
+            secret_access_key = "s2"
+            "#,
+        );
+        assert!(matches!(res, Err(KeyringError::DuplicateKeyId(id)) if id == "AKIAONE"));
+    }
+
+    #[test]
+    fn keyring_toml_empty_rejected() {
+        assert!(matches!(
+            Keyring::from_toml_str(""),
+            Err(KeyringError::Empty)
+        ));
+        assert!(matches!(
+            Keyring::from_entries(std::iter::empty()),
+            Err(KeyringError::Empty)
+        ));
+    }
+
+    #[test]
+    fn keyring_toml_empty_fields_rejected() {
+        for (toml, field) in [
+            (
+                "[[key]]\naccess_key_id = \"\"\nsecret_access_key = \"s\"",
+                "access_key_id",
+            ),
+            (
+                "[[key]]\naccess_key_id = \"A\"\nsecret_access_key = \"\"",
+                "secret_access_key",
+            ),
+            (
+                "[[key]]\naccess_key_id = \"A\"\nsecret_access_key = \"s\"\nsession_token = \"\"",
+                "session_token",
+            ),
+        ] {
+            let res = Keyring::from_toml_str(toml);
+            assert!(
+                matches!(res, Err(KeyringError::EmptyField { index: 1, field: f }) if f == field),
+                "{field}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyring_toml_unknown_field_rejected() {
+        // deny_unknown_fields: a typo'd `session_tokn` must not silently
+        // demote a token-bearing entry to a static key.
+        let res = Keyring::from_toml_str(
+            "[[key]]\naccess_key_id = \"A\"\nsecret_access_key = \"s\"\nsession_tokn = \"t\"",
+        );
+        assert!(matches!(res, Err(KeyringError::Toml(_))), "{res:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_file_mode_predicate() {
+        assert!(!mode_is_group_or_other_readable(0o600));
+        assert!(!mode_is_group_or_other_readable(0o400));
+        assert!(mode_is_group_or_other_readable(0o640));
+        assert!(mode_is_group_or_other_readable(0o604));
+        assert!(mode_is_group_or_other_readable(0o644));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_world_readable_file_warns_but_loads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.toml");
+        std::fs::write(
+            &path,
+            "[[key]]\naccess_key_id = \"AKIAONE\"\nsecret_access_key = \"s1\"\n",
+        )
+        .unwrap();
+        for mode in [0o644, 0o600] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            // 0o644 takes the warn path; both must load fine (warn ≠ fail).
+            let keyring = Keyring::from_toml_file(&path).unwrap();
+            assert_eq!(keyring.len(), 1);
+        }
+    }
+
+    #[test]
+    fn keyring_missing_file_is_io_error() {
+        let res = Keyring::from_toml_file(Path::new("/nonexistent/keyring.toml"));
+        assert!(matches!(res, Err(KeyringError::Io { .. })), "{res:?}");
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let keyring = keyring_of(&[(AKID, SECRET, Some(TOKEN))]);
+        let debug = format!("{keyring:?} {:?}", keyring.get(AKID).unwrap());
+        assert!(!debug.contains(SECRET), "{debug}");
+        assert!(!debug.contains(TOKEN), "{debug}");
+        assert!(debug.contains(AKID), "{debug}");
     }
 }

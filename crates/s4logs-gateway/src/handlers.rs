@@ -5,9 +5,11 @@
 //!   CW Logs API subset.
 //! - **SigV4** (DESIGN.md §11.2): opt-in via `GatewayConfig::auth`. With
 //!   `AuthMode::SigV4`, the API route verifies every request against the
-//!   static credential before dispatch; `/health`, `/ready` and `/metrics`
-//!   stay exempt. With the default `AuthMode::None` the `Authorization`
-//!   header is ignored (P1 posture — deploy behind TLS + network boundary).
+//!   configured credential keyring (static keys, optional session tokens —
+//!   `crate::auth` module docs) before dispatch; `/health`, `/ready` and
+//!   `/metrics` stay exempt. With the default `AuthMode::None` the
+//!   `Authorization` header is ignored (P1 posture — deploy behind TLS +
+//!   network boundary).
 //! - `GET /health` (unconditional 200), `GET /ready` (sink probe + last
 //!   flush outcome), `GET /metrics` (Prometheus).
 
@@ -118,11 +120,7 @@ pub fn build_app(state: AppState) -> Router {
 /// SigV4 verification (no-op for `AuthMode::None`). The body must be
 /// buffered to compute the payload hash; it is replayed downstream.
 async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let AuthMode::SigV4 {
-        access_key,
-        secret_key,
-    } = &state.0.auth
-    else {
+    let AuthMode::SigV4 { keyring } = &state.0.auth else {
         return next.run(req).await;
     };
     let (parts, body) = req.into_parts();
@@ -142,8 +140,7 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
         }
     };
     let verdict = auth::verify(
-        access_key,
-        secret_key,
+        keyring,
         &auth::RequestView {
             method: parts.method.as_str(),
             path: parts.uri.path(),

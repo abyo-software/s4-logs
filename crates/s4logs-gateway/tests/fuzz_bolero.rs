@@ -15,7 +15,7 @@ use s4logs_gateway::api::{
     CreateLogGroupRequest, CreateLogStreamRequest, DescribeLogGroupsRequest,
     DescribeLogStreamsRequest, PutLogEventsRequest,
 };
-use s4logs_gateway::auth::{RequestView, verify};
+use s4logs_gateway::auth::{KeyEntry, Keyring, RequestView, verify};
 use s4logs_gateway::routing::RoutingConfig;
 use s4logs_gateway::wal::WalEntry;
 
@@ -52,11 +52,39 @@ fn api_request_decode_bolero() {
     });
 }
 
+/// The keyring TOML is operator-supplied but read at startup from a file the
+/// operator may template badly — parse must never panic.
+#[test]
+fn keyring_toml_parse_bolero() {
+    check!().with_type::<String>().for_each(|s| {
+        let _ = Keyring::from_toml_str(s);
+    });
+}
+
 /// SigV4 verification parses an attacker-controlled Authorization header
-/// (plus x-amz-date and arbitrary signed-header lists) — the entire parse +
-/// canonicalize + HMAC chain must fail closed without panicking.
+/// (plus x-amz-date, arbitrary signed-header lists and x-amz-security-token
+/// values) — the entire parse + token-rule + canonicalize + HMAC chain must
+/// fail closed without panicking. The keyring carries both a static and a
+/// token-bearing entry so both rule paths are driven.
 #[test]
 fn sigv4_verify_bolero() {
+    let keyring = Keyring::from_entries([
+        (
+            "AKIDEXAMPLE".to_owned(),
+            KeyEntry {
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_owned(),
+                session_token: None,
+            },
+        ),
+        (
+            "ASIDEXAMPLE".to_owned(),
+            KeyEntry {
+                secret_access_key: "another-secret".to_owned(),
+                session_token: Some("fuzz-session-token".to_owned()),
+            },
+        ),
+    ])
+    .unwrap();
     check!()
         .with_type::<(
             String,
@@ -86,8 +114,7 @@ fn sigv4_verify_bolero() {
             // Any outcome but a panic is correct; with random headers the
             // overwhelming majority must be Err.
             let _ = verify(
-                "AKIDEXAMPLE",
-                "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+                &keyring,
                 &req,
                 std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_781_000_000),
             );

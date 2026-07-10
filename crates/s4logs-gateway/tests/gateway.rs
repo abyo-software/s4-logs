@@ -22,7 +22,9 @@ use s4logs_core::record::LogRecord;
 use s4logs_core::sink::{ChunkSink, MemorySink, PutReceipt, SinkError};
 use s4logs_gateway::api::InputLogEvent;
 use s4logs_gateway::forward::{CwForward, ForwardError};
-use s4logs_gateway::{AuthMode, Gateway, GatewayConfig, GatewaySink, RoutingConfig};
+use s4logs_gateway::{
+    AuthMode, Gateway, GatewayConfig, GatewaySink, KeyEntry, Keyring, RoutingConfig,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
@@ -869,14 +871,30 @@ async fn wal_write_failure_fails_request_with_500_internal_failure() {
 
 const AK: &str = "AKIAGATEWAYTEST";
 const SK: &str = "gateway-test-secret-key/with+chars";
+const AK2: &str = "AKIAGATEWAYSECOND";
+const SK2: &str = "second-gateway-secret";
+const SESSION_TOKEN: &str = "FQoGZXIvYXdzEXAMPLEsessiontoken/abc+def=";
 
 fn sigv4_gw(routing: &str) -> (Gateway, Arc<MemorySink>, Arc<MockCw>) {
-    gw(routing, |cfg| {
-        cfg.auth = AuthMode::SigV4 {
-            access_key: AK.to_owned(),
-            secret_key: SK.to_owned(),
-        }
-    })
+    gw(routing, |cfg| cfg.auth = AuthMode::sigv4_single(AK, SK))
+}
+
+fn keyring_gw(keyring: Keyring) -> (Gateway, Arc<MemorySink>, Arc<MockCw>) {
+    gw("", |cfg| cfg.auth = AuthMode::SigV4 { keyring })
+}
+
+fn key_entry(secret: &str, token: Option<&str>) -> KeyEntry {
+    KeyEntry {
+        secret_access_key: secret.to_owned(),
+        session_token: token.map(str::to_owned),
+    }
+}
+
+/// Gateway whose single keyring entry carries a session token.
+fn token_gw() -> (Gateway, Arc<MemorySink>, Arc<MockCw>) {
+    keyring_gw(
+        Keyring::from_entries([(AK.to_owned(), key_entry(SK, Some(SESSION_TOKEN)))]).unwrap(),
+    )
 }
 
 /// Sign `body_signed` with the official AWS signer, then send `body_sent`
@@ -889,13 +907,45 @@ fn signed_req(
     time: SystemTime,
     unsigned_payload: bool,
 ) -> Request<Body> {
+    signed_req_as(
+        action,
+        body_signed,
+        body_sent,
+        access_key,
+        SK,
+        None,
+        time,
+        unsigned_payload,
+    )
+}
+
+/// [`signed_req`] with explicit secret + optional session token (the AWS
+/// signer emits and signs `x-amz-security-token` when the credentials carry
+/// a token).
+#[allow(clippy::too_many_arguments)] // test helper mirroring the signer surface
+fn signed_req_as(
+    action: &str,
+    body_signed: &str,
+    body_sent: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    time: SystemTime,
+    unsigned_payload: bool,
+) -> Request<Body> {
     use aws_sigv4::http_request::{
         PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign,
     };
     use aws_sigv4::sign::v4;
 
-    let identity =
-        aws_credential_types::Credentials::new(access_key, SK, None, None, "test").into();
+    let identity = aws_credential_types::Credentials::new(
+        access_key,
+        secret_key,
+        session_token.map(str::to_owned),
+        None,
+        "test",
+    )
+    .into();
     let mut settings = SigningSettings::default();
     if unsigned_payload {
         // Make the signer emit (and sign) `x-amz-content-sha256: UNSIGNED-PAYLOAD`.
@@ -1087,6 +1137,286 @@ async fn sigv4_missing_authorization_rejected_health_exempt() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{path} must skip auth");
     }
+}
+
+// -------------------------------------------- SigV4 keyring + session token
+
+#[tokio::test]
+async fn sigv4_multi_key_both_keys_accepted() {
+    let keyring = Keyring::from_entries([
+        (AK.to_owned(), key_entry(SK, None)),
+        (AK2.to_owned(), key_entry(SK2, None)),
+    ])
+    .unwrap();
+    let (gateway, sink, _cw) = keyring_gw(keyring);
+    let app = gateway.app();
+    for (ak, sk, msg) in [(AK, SK, "key one"), (AK2, SK2, "key two")] {
+        let body = put_body("/g", "s", &[(JUN10, msg)]).to_string();
+        let resp = app
+            .clone()
+            .oneshot(signed_req_as(
+                "PutLogEvents",
+                &body,
+                &body,
+                ak,
+                sk,
+                None,
+                SystemTime::now(),
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{ak} must verify");
+    }
+    gateway.buffers().flush_all().await.unwrap();
+    let data = data_keys(&sink);
+    assert_eq!(decode_records(&sink, &data[0]).len(), 2);
+}
+
+#[tokio::test]
+async fn sigv4_multi_key_unknown_id_rejected() {
+    let keyring = Keyring::from_entries([
+        (AK.to_owned(), key_entry(SK, None)),
+        (AK2.to_owned(), key_entry(SK2, None)),
+    ])
+    .unwrap();
+    let (gateway, sink, _cw) = keyring_gw(keyring);
+    let body = put_body("/g", "s", &[(JUN10, "m")]).to_string();
+    let resp = gateway
+        .app()
+        .oneshot(signed_req_as(
+            "PutLogEvents",
+            &body,
+            &body,
+            "AKIANOTINRING",
+            SK,
+            None,
+            SystemTime::now(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["__type"], "InvalidSignatureException");
+    gateway.buffers().flush_all().await.unwrap();
+    assert!(data_keys(&sink).is_empty());
+}
+
+#[tokio::test]
+async fn sigv4_session_token_signed_accepted() {
+    let (gateway, sink, _cw) = token_gw();
+    let body = put_body("/g", "s", &[(JUN10, "token hello")]).to_string();
+    let req = signed_req_as(
+        "PutLogEvents",
+        &body,
+        &body,
+        AK,
+        SK,
+        Some(SESSION_TOKEN),
+        SystemTime::now(),
+        false,
+    );
+    // Precondition for the pass-through proof: the official signer must have
+    // put the token header into SignedHeaders (so a 200 shows our canonical
+    // reconstruction carried it through the signature).
+    let auth_header = req
+        .headers()
+        .get("authorization")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        auth_header.contains("x-amz-security-token"),
+        "signer did not sign the token header: {auth_header}"
+    );
+    let resp = gateway.app().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    gateway.buffers().flush_all().await.unwrap();
+    let data = data_keys(&sink);
+    assert_eq!(decode_records(&sink, &data[0])[0].message, "token hello");
+}
+
+#[tokio::test]
+async fn sigv4_session_token_missing_rejected() {
+    // Entry requires a token; a token-less (otherwise valid) request fails.
+    let (gateway, sink, _cw) = token_gw();
+    let body = put_body("/g", "s", &[(JUN10, "m")]).to_string();
+    let resp = gateway
+        .app()
+        .oneshot(signed_req_as(
+            "PutLogEvents",
+            &body,
+            &body,
+            AK,
+            SK,
+            None,
+            SystemTime::now(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["__type"], "InvalidSignatureException");
+    gateway.buffers().flush_all().await.unwrap();
+    assert!(data_keys(&sink).is_empty());
+}
+
+#[tokio::test]
+async fn sigv4_session_token_mismatch_rejected() {
+    // Correctly signed request whose (signed) token is not the configured
+    // one — behavior test for the constant-time compare.
+    let (gateway, _sink, _cw) = token_gw();
+    let body = put_body("/g", "s", &[(JUN10, "m")]).to_string();
+    let resp = gateway
+        .app()
+        .oneshot(signed_req_as(
+            "PutLogEvents",
+            &body,
+            &body,
+            AK,
+            SK,
+            Some("not-the-configured-token"),
+            SystemTime::now(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["__type"], "InvalidSignatureException");
+}
+
+#[tokio::test]
+async fn sigv4_session_token_unsigned_header_rejected() {
+    // Correct token value but appended AFTER signing — not in SignedHeaders,
+    // so the signature does not cover it: must be rejected.
+    let (gateway, _sink, _cw) = token_gw();
+    let body = put_body("/g", "s", &[(JUN10, "m")]).to_string();
+    let mut req = signed_req_as(
+        "PutLogEvents",
+        &body,
+        &body,
+        AK,
+        SK,
+        None,
+        SystemTime::now(),
+        false,
+    );
+    req.headers_mut().insert(
+        "x-amz-security-token",
+        axum::http::HeaderValue::from_static(SESSION_TOKEN),
+    );
+    let resp = gateway.app().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["__type"], "InvalidSignatureException");
+}
+
+#[tokio::test]
+async fn sigv4_static_key_rejects_token_bearing_request() {
+    // Legacy no-token entry: a request carrying a (signed) session token is
+    // rejected even though the signature itself is valid — rule (b).
+    let (gateway, sink, _cw) = sigv4_gw("");
+    let body = put_body("/g", "s", &[(JUN10, "m")]).to_string();
+    let resp = gateway
+        .app()
+        .oneshot(signed_req_as(
+            "PutLogEvents",
+            &body,
+            &body,
+            AK,
+            SK,
+            Some(SESSION_TOKEN),
+            SystemTime::now(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["__type"], "InvalidSignatureException");
+    gateway.buffers().flush_all().await.unwrap();
+    assert!(data_keys(&sink).is_empty());
+}
+
+#[tokio::test]
+async fn sigv4_keyring_from_toml_file_end_to_end() {
+    // The exact path the CLI will take: keyring TOML file → Keyring →
+    // AuthMode::SigV4 → middleware.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keyring.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[[key]]\naccess_key_id = \"{AK}\"\nsecret_access_key = \"{SK}\"\n\n\
+             [[key]]\naccess_key_id = \"{AK2}\"\nsecret_access_key = \"{SK2}\"\n\
+             session_token = \"{SESSION_TOKEN}\"\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let keyring = Keyring::from_toml_file(&path).unwrap();
+    let (gateway, sink, _cw) = keyring_gw(keyring);
+    let app = gateway.app();
+
+    // Static entry verifies without a token…
+    let body = put_body("/g", "s", &[(JUN10, "file static")]).to_string();
+    let resp = app
+        .clone()
+        .oneshot(signed_req_as(
+            "PutLogEvents",
+            &body,
+            &body,
+            AK,
+            SK,
+            None,
+            SystemTime::now(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // …the token entry requires (and accepts) its token…
+    let body = put_body("/g", "s", &[(JUN10, "file token")]).to_string();
+    let resp = app
+        .clone()
+        .oneshot(signed_req_as(
+            "PutLogEvents",
+            &body,
+            &body,
+            AK2,
+            SK2,
+            Some(SESSION_TOKEN),
+            SystemTime::now(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // …and an unknown id still fails closed.
+    let body = put_body("/g", "s", &[(JUN10, "nope")]).to_string();
+    let resp = app
+        .clone()
+        .oneshot(signed_req_as(
+            "PutLogEvents",
+            &body,
+            &body,
+            "AKIANOTINRING",
+            SK,
+            None,
+            SystemTime::now(),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    gateway.buffers().flush_all().await.unwrap();
+    let data = data_keys(&sink);
+    assert_eq!(decode_records(&sink, &data[0]).len(), 2);
 }
 
 // ------------------------------------------------------ Describe* pagination
