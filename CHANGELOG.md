@@ -7,7 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.1.1] — 2026-06-27
+Hardening + continuous-archiving wave. **No on-disk format change** — the
+1.x format-freeze contract (DESIGN.md §14) is intact. `drain --follow`
+state is in-memory only; the SigV4 keyring and TLS/EMF/objstore changes
+touch no persisted format.
+
+### Added
+
+- **`s4logs drain --follow`** (DESIGN.md §15) — continuous-archiver daemon:
+  re-discovers groups every `--interval` (5m), drains complete windows
+  older than `--min-age` (1h), and runs a stateless time-based reconcile
+  sweep every `--reconcile-every` (24h) over the trailing
+  `--reconcile-depth` (48h), so late-arriving events are appended without
+  any operator scheduling. Optional `--metrics-addr` serves
+  `/health` `/ready` `/metrics`
+  (`s4logs_follow_ticks_total{result}`,
+  `s4logs_follow_reconcile_sweeps_total{result}`,
+  `s4logs_follow_last_success_unix`). SIGTERM aborts mid-tick safely
+  (manifest idempotency re-drains the interrupted window). Example
+  systemd unit in `contrib/systemd/`.
+- **`s4logs serve --auth-keyring <FILE>`** — SigV4 verification against
+  multiple static keys from a TOML keyring (`[[key]]` with
+  `access_key_id`, `secret_access_key`, optional `session_token`).
+  Session tokens are verified as operator-issued static triples
+  (constant-time compare, token header must be signed); the gateway still
+  cannot validate IAM/STS-issued temporary credentials offline. Unknown
+  key ids answer identically to bad signatures (dummy-verification path,
+  no key-existence oracle). Group/other-readable keyring files log a
+  warning.
+- **`s4-emf::EmfDocument::samples_bounded_bytes(max_samples, max_values,
+  max_metadata_bytes)`** — byte-aware expansion guard (the variant
+  `samples_bounded`'s docs promised): additionally pre-estimates the
+  metadata string bytes (`namespace`/metric name/unit/dimension key+value)
+  that flattening would clone, rejecting with the new
+  `EmfError::MetadataTooLarge` before any materialization.
+- Bolero fuzz targets for the v1.1.0-extracted crates and the new
+  surfaces: `s4-emf` (`emf_parse`, structured parse with
+  bounded-expansion soundness invariants, builder→parse roundtrip) and
+  the gateway keyring TOML parser; the nightly fuzz workflow matrix now
+  also covers the four s4logs-gateway targets that previously ran only on
+  the external fuzz farm (6 → 14 CI targets).
+
+### Fixed
+
+Findings from an adversarial review (Codex CLI) of the v1.1.x surface,
+plus mutation-testing gaps — each landed failing-test-first:
+
+- `s4-objstore::get_range` no longer trusts the endpoint: a response
+  larger than the requested span is rejected (`RangeOverrun`) with peak
+  allocation bounded by the request size, instead of buffering whatever
+  a buggy or malicious S3-compatible endpoint returns.
+- `s4-objstore::list_keys` returns a typed `ListTruncated` error when a
+  page reports `IsTruncated` without a continuation token, instead of
+  silently returning a partial listing.
+- `s4-tls`: the ACME cache directory is created/tightened to mode 0700
+  before use (account keys were previously umask-dependent).
+- `s4-observability`: `/ready` answers 503 within a 5 s probe timeout
+  instead of hanging indefinitely on a stuck S3 probe.
+- `s4-emf`: `EmfBuilder::build()` now enforces its documented round-trip
+  contract — referenced members are shape-validated (not just
+  presence-checked), the reserved `_aws` member name is rejected
+  (`ReservedMemberName`), and non-finite metric values fail the build
+  (`NonFiniteMetricValue`) instead of being silently serialized as `0`.
+
+### Security
+
+- Dependency updates for two RUSTSEC advisories published since v1.1.1:
+  anyhow 1.0.102 → 1.0.103 (RUSTSEC-2026-0190, unsound `downcast_mut`)
+  and crossbeam-epoch 0.9.18 → 0.9.20 (RUSTSEC-2026-0204). Neither code
+  path is reachable from S4 Logs' usage as far as we can tell; updated on
+  principle (`cargo deny` gates the build).
+
+### Quality / verification
+
+- cargo-mutants over the four v1.1.0-extracted crates: 15 surviving
+  mutants closed (boundary tests, accessor pins, a real TLS-serve
+  integration test with a test-generated certificate); `serve_acme`'s
+  network path is documented as not locally testable. The two s4logs-core
+  accessor mutants from the 1.0.0-era run are also closed (committed +
+  pending sum pinned exactly).
 
 Patch release wrapping up the two follow-ups left dangling at v1.1.0: an EMF
 DoS guard in `s4-emf` and the CLI surface for the ACME path that already

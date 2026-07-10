@@ -176,6 +176,42 @@ s4logs drain --log-group /app/api --bucket my-archive-bucket --reconcile
 s4logs report --all --bucket my-archive-bucket
 ```
 
+### Continuous archiving (`drain --follow`)
+
+One-shot drains and cron lines work, but the safe schedule (drain late
+enough that stragglers have landed, reconcile periodically anyway) is
+exactly the kind of policy that should live in the tool, not in your
+crontab. `--follow` runs drain as a daemon:
+
+```console
+s4logs drain --all --bucket my-archive-bucket --follow \
+  --interval 5m --min-age 1h \
+  --reconcile-every 24h --reconcile-depth 48h \
+  --metrics-addr 127.0.0.1:9464
+```
+
+Every tick (`--interval`) it re-discovers matching groups (new groups are
+picked up automatically) and drains complete windows older than
+`--min-age` — a deliberately conservative default against CloudWatch's
+backdated-event indexing lag (measured 3–5.5 min) *and* agents that
+deliver late. Once per `--reconcile-every` it additionally re-pages the
+trailing `--reconcile-depth` of archived windows and appends anything
+that arrived after the drain (same event-identity dedup as
+`--reconcile`). The sweep is time-based and stateless, so restarts never
+lose repair coverage; a restart's first tick re-checks manifests from
+group creation — cheap when the archive is complete (manifest reads
+only), and any window found *without* a valid manifest is re-drained
+through CloudWatch, which is exactly the recovery you want.
+SIGTERM aborts even a mid-window tick safely — manifests are written only
+on window completion, so an interrupted window is simply re-drained.
+
+`--metrics-addr` serves `/health`, `/ready` (503 until the first
+successful tick) and Prometheus `/metrics`
+(`s4logs_follow_ticks_total{result}`,
+`s4logs_follow_reconcile_sweeps_total{result}`,
+`s4logs_follow_last_success_unix`). An example systemd unit ships in
+[`contrib/systemd/`](contrib/systemd/).
+
 ### Run the bypass gateway (Mode B)
 
 ```console
@@ -189,7 +225,24 @@ s4logs serve --listen 0.0.0.0:8080 \
 replay on restart — at-least-once). To require signed requests, add
 `--auth-mode sigv4` with `S4LOGS_AUTH_ACCESS_KEY` / `S4LOGS_AUTH_SECRET`;
 agents and SDKs already sign, so no client change is needed beyond matching
-credentials.
+credentials. For more than one client credential — or operator-issued
+session-token triples — use `--auth-keyring keys.toml` instead:
+
+```toml
+[[key]]
+access_key_id = "AKIA...A"
+secret_access_key = "..."
+
+[[key]]
+access_key_id = "AKIA...B"
+secret_access_key = "..."
+session_token = "..."   # verified as a static, operator-distributed value
+```
+
+Keep the keyring file mode 0600 (a group/other-readable file logs a
+warning). The gateway cannot validate IAM/STS-issued temporary
+credentials offline — a `session_token` here is a static value you issue
+and distribute, not an STS integration.
 
 `routing.toml` (first match wins):
 
@@ -483,11 +536,14 @@ anyone, not just us. S4 Logs handles this honestly:
 
 ## Limitations (read before deploying)
 
-- **SigV4 verification is opt-in and single-key.** `--auth-mode sigv4`
-  verifies incoming signatures against one static key pair — enough for
-  agents/SDKs, but there is no IAM integration, no session tokens, no
-  presigned URLs. Default remains no verification: then run it behind TLS
-  and a network boundary (security group / private subnet / mTLS mesh).
+- **SigV4 verification is opt-in and static.** `--auth-mode sigv4`
+  verifies incoming signatures against one static key pair, or several via
+  `--auth-keyring` (each entry optionally carrying an operator-issued
+  session token, verified as a static value). There is still no IAM/STS
+  integration — the gateway cannot validate AWS-issued temporary
+  credentials offline — and no presigned URLs. Default remains no
+  verification: then run it behind TLS and a network boundary (security
+  group / private subnet / mTLS mesh).
 - **Durability is opt-in via `--wal-dir`.** With it, events are fsynced
   before the ack and replayed on restart (at-least-once: duplicates are
   possible after a crash, never silent loss). The segment file *and* its
@@ -506,7 +562,10 @@ anyone, not just us. S4 Logs handles this honestly:
   windows, dedups against the archive by event identity, and appends only
   what is missing. Reconcile re-pages the full window (same FilterLogEvents
   time cost as draining it), so it is a repair tool, not a cheap
-  verification sweep.
+  verification sweep. `drain --follow` bakes both mitigations in as
+  defaults (`--min-age 1h` plus a periodic reconcile sweep) — if you run
+  the daemon, this failure mode requires actively opting out of the
+  safeguards.
 - **Drain speed is latency-bound, not quota-bound.** A real 5 GiB drain
   took 94.6 min at `--concurrency 4` with zero throttling and $0 in API
   charges; FilterLogEvents page latency is the bottleneck, so TB-scale
