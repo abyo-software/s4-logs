@@ -426,14 +426,17 @@ against a real us-east-1 account (KB-scale, ~cents):
 
 All resources were deleted afterward (bucket, log groups, IAM detached).
 
-### 2-hour sustained soak (2026-06-12)
+### 24-hour sustained soak (2026-07-10→11)
 
-A 2 h LocalStack soak at 100 req/s × 10 events across 3 log groups:
-**715,817 requests / 7,158,170 events acked / 0 failures**, all
-**7,158,170 events durable** (0 loss), 3,878 flushes, **RSS delta 2.3 MiB**
-over the run (no leak). The 24 h Marketplace-gate soak uses the same
-harness (`soak.yml`, `S4LOGS_SOAK_SECONDS=86400`) and needs a self-hosted
-runner (GitHub-hosted jobs cap at 6 h).
+A **24.02 h** LocalStack soak across 3 log groups:
+**4,318,072 requests / 43,180,720 events acked / 0 failures**, all
+**43,180,720 events durable** (0 loss), 43,207 flushes, and **no RSS
+growth** (16.2 MiB → 8.1 MiB over the run — no leak). Measured on a dev
+host (LocalStack + Docker) against the current code
+(`./scripts/soak.sh 86400`). An earlier 2 h run (2026-06-12) recorded
+715,817 requests / 7,158,170 events / 0 loss / RSS delta 2.3 MiB. The
+same harness (`soak.yml`, `S4LOGS_SOAK_SECONDS=86400`) runs in CI on a
+self-hosted runner (GitHub-hosted jobs cap at 6 h).
 
 ## No lock-in: your data is plain zstd
 

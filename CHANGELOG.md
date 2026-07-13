@@ -80,6 +80,14 @@ plus mutation-testing gaps — each landed failing-test-first:
 
 ### Quality / verification
 
+- **24 h sustained soak** against this wave's code (the Marketplace-gate
+  duration, previously only a 2 h run): 4,318,072 requests /
+  **43,180,720 events acked / 0 failures**, all events durable, 43,207
+  flushes, **no RSS growth** (16.2 MiB → 8.1 MiB over the run) — no leak.
+  Measured 2026-07-10→11, LocalStack + Docker on a dev host
+  (`S4LOGS_SOAK_SECONDS=86400`, ran 24.02 h); a CI self-hosted-runner
+  soak is still the path to reproduce this in the pipeline (GitHub-hosted
+  jobs cap at 6 h).
 - cargo-mutants over the four v1.1.0-extracted crates: 15 surviving
   mutants closed (boundary tests, accessor pins, a real TLS-serve
   integration test with a test-generated certificate); `serve_acme`'s
