@@ -7,10 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-07-14
+
 Hardening + continuous-archiving wave. **No on-disk format change** — the
 1.x format-freeze contract (DESIGN.md §14) is intact. `drain --follow`
 state is in-memory only; the SigV4 keyring and TLS/EMF/objstore changes
 touch no persisted format.
+
+**SemVer note.** A proper minor: the `drain --follow` flags,
+`serve --auth-keyring`, `s4-emf::samples_bounded_bytes`, and new error
+variants are additive public-API surface. The one source-breaking change
+is the `s4logs_gateway::AuthMode::SigV4` variant shape
+(`{ access_key, secret_key }` → `{ keyring }`); these workspace crates
+are git-dependency-only (not published to crates.io) and the CLI —
+their only in-tree consumer — is updated in lockstep, with
+`AuthMode::sigv4_single()` preserving the old single-key construction.
+The SemVer-stable surfaces (CLI subcommand set, on-disk formats) are
+unchanged.
 
 ### Added
 
