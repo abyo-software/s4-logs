@@ -45,8 +45,20 @@ cargo fetch --locked >/dev/null
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-cargo about generate --frozen --fail -c about.toml "${ABOUT_ARGS[@]}" \
-  -o "$tmp/THIRD_PARTY_LICENSES.html" about.hbs
+# render <out.html> <template.hbs> <cargo-about args...>: cargo-about's HTML
+# plus the notices it does not render (scripts/third_party_notices.py:
+# NOTICE/COPYRIGHT files, bundled-code licenses, real texts where cargo-about
+# fell back to a generic template; reviewed upstream copies for crates that
+# ship none live in third-party-licenses/<name>-<version>/).
+render() {
+  local out="$1" hbs="$2"
+  shift 2
+  cargo about generate --frozen --fail -c about.toml "$@" --format json -o "$out.json"
+  cargo about generate --frozen --fail -c about.toml "$@" -o "$out.base" "$hbs"
+  python3 scripts/third_party_notices.py "$out.json" "$out.base" third-party-licenses > "$out"
+}
+
+render "$tmp/THIRD_PARTY_LICENSES.html" about.hbs "${ABOUT_ARGS[@]}"
 
 if [ "$mode" = "write" ]; then
   mkdir -p "$(dirname "$OUT")"
