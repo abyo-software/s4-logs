@@ -2,6 +2,7 @@
 """Append the license/notice files cargo-about does not render to its HTML.
 
 Usage: third_party_notices.py ABOUT_JSON ABOUT_HTML VENDORED_DIR > OUT_HTML
+       third_party_notices.py --self-test
 
 `cargo about generate` renders one text per (license, distinct file). It
 misses three things this script adds, deterministically, as a final section:
@@ -61,16 +62,24 @@ NO_HOLDER = {
     "BlueOak-1.0.0",
     "Unicode-3.0",
 }
-# Phrases that identify a license's text, used to check that a crate file
-# really supplies the license cargo-about rendered from a generic template.
+# Distinguishing phrases (lower-case, whitespace-normalised) that identify a
+# license's text: (must contain all, must contain none). Used to check that a
+# crate file really supplies the license cargo-about rendered from a generic
+# template; neighbouring licenses (MIT/MIT-0, ISC/0BSD, BSD-2/BSD-3) differ in
+# the clauses listed.
+_KEEP_NOTICE = "the above copyright notice and this permission notice shall be included"
+_ISC_GRANT = "permission to use, copy, modify, and/or distribute this software for any purpose"
+_ISC_NOTICE = "provided that the above copyright notice and this permission notice appear in all copies"
+_BSD_BINARY = "redistributions in binary form must reproduce"
+_BSD_NAME = "neither the name"
 MARKERS = {
-    "MIT": "permission is hereby granted, free of charge",
-    "MIT-0": "permission is hereby granted, free of charge",
-    "ISC": "permission to use, copy, modify, and/or distribute this software for any purpose",
-    "BSD-2-Clause": "redistributions in binary form must reproduce",
-    "BSD-3-Clause": "neither the name",
-    "0BSD": "permission to use, copy, modify, and/or distribute this software for any purpose",
-    "Zlib": "altered source versions must be plainly marked",
+    "MIT": (["permission is hereby granted, free of charge", _KEEP_NOTICE], []),
+    "MIT-0": (["permission is hereby granted, free of charge"], [_KEEP_NOTICE]),
+    "ISC": ([_ISC_GRANT, _ISC_NOTICE], []),
+    "0BSD": ([_ISC_GRANT], [_ISC_NOTICE]),
+    "BSD-2-Clause": ([_BSD_BINARY], [_BSD_NAME]),
+    "BSD-3-Clause": ([_BSD_BINARY, _BSD_NAME], []),
+    "Zlib": (["altered source versions must be plainly marked"], []),
 }
 PLACEHOLDER = re.compile(r"<(year|owner|copyright holders?|organization)>", re.I)
 NOT_ELECTED = re.compile(r"GNU (LESSER |LIBRARY )?GENERAL PUBLIC LICENSE")
@@ -83,6 +92,43 @@ def norm(text):
 def read(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read()
+
+
+def supplies(text, lic_id):
+    """True if `text` contains a real (non-template) copy of `lic_id`.
+
+    Fails closed: a file that also contains a neighbouring license's
+    distinguishing clause does not count (vendor a reviewed copy instead)."""
+    if lic_id not in MARKERS or PLACEHOLDER.search(text):
+        return False
+    t = norm(text).lower()
+    need, forbid = MARKERS[lic_id]
+    return all(p in t for p in need) and not any(p in t for p in forbid)
+
+
+def self_test():
+    mit = ("Copyright (c) 2020 A. Permission is hereby granted, free of charge, to any "
+           "person ... The above copyright notice and this permission notice shall be "
+           "included in all copies")
+    mit0 = "Copyright 2020 A. Permission is hereby granted, free of charge, to any person ..."
+    isc = ("Copyright 2020 A. Permission to use, copy, modify, and/or distribute this software "
+           "for any purpose with or without fee is hereby granted, provided that the above "
+           "copyright notice and this permission notice appear in all copies.")
+    obsd = ("Copyright 2020 A. Permission to use, copy, modify, and/or distribute this software "
+            "for any purpose with or without fee is hereby granted.")
+    bsd2 = "Copyright 2020 A. Redistributions in binary form must reproduce the above"
+    bsd3 = bsd2 + " ... Neither the name of the copyright holder nor"
+    cases = {
+        ("MIT", mit): True, ("MIT", mit0): False, ("MIT-0", mit0): True, ("MIT-0", mit): False,
+        ("ISC", isc): True, ("ISC", obsd): False, ("0BSD", obsd): True, ("0BSD", isc): False,
+        ("BSD-2-Clause", bsd2): True, ("BSD-2-Clause", bsd3): False,
+        ("BSD-3-Clause", bsd3): True, ("BSD-3-Clause", bsd2): False,
+        ("MIT", mit.replace("2020 A", "<year> <copyright holders>")): False,
+        ("Apache-2.0", mit): False,
+    }
+    for (lic_id, text), want in cases.items():
+        assert supplies(text, lic_id) == want, (lic_id, text[:40], want)
+    print("third_party_notices self-test: %d cases passed" % len(cases))
 
 
 def git_checkout_root(manifest_path, source):
@@ -100,6 +146,9 @@ def git_checkout_root(manifest_path, source):
 
 
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return
     about_json, about_html, vendored_dir = sys.argv[1:4]
     with open(about_json, encoding="utf-8") as f:
         about = json.load(f)
@@ -125,10 +174,7 @@ def main():
             reviewed[(fields[0], fields[1], fields[2])] = fields[3]
     unreviewed = []
 
-    def supplies(text, lic_id):
-        marker = MARKERS.get(lic_id)
-        return bool(marker) and marker in norm(text).lower() and not PLACEHOLDER.search(text)
-
+    aliases = set()  # files identical to a text cargo-about already rendered
     entries = {}  # normalised text -> {"text": str, "uses": [(name, version, label)]}
     resolved = set()  # (name, version, license id) whose real text is included
 
@@ -149,6 +195,7 @@ def main():
         if not n:
             return False
         if n in known:
+            aliases.add((key[0], key[1], label))
             return True
         entry = entries.setdefault(n, {"text": text, "uses": []})
         use = (key[0], key[1], label)
@@ -239,6 +286,18 @@ def main():
         out.append('                <pre class="license-text">%s</pre>' % html.escape(entry["text"]))
         out.append("            </li>")
     out.append("        </ul>")
+    if aliases:
+        out.append(
+            "        <p>These files are identical to a license text reproduced above"
+            " (under the crate cargo-about attributed it to):</p>"
+        )
+        out.append('        <ul class="license-used-by">')
+        for name, version, label in sorted(aliases):
+            out.append(
+                "            <li>%s %s &mdash; %s</li>"
+                % (html.escape(name), html.escape(version), html.escape(label))
+            )
+        out.append("        </ul>")
     section = "\n".join(out) + "\n"
 
     marker = "    </main>"
