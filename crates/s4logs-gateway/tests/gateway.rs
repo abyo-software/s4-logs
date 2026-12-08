@@ -1595,3 +1595,70 @@ async fn memory_cap_flushes_largest_then_returns_503() {
         "the pre-503 emergency flush still ran"
     );
 }
+
+// ------------------------------------------- secure-by-default exposure guard
+
+/// Serve on `bind` with an already-fired shutdown and return the outcome.
+async fn serve_once(gateway: Gateway, bind: &str) -> Result<(), s4logs_gateway::GatewayError> {
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        gateway.serve_listener(listener, async {}),
+    )
+    .await
+    .unwrap()
+}
+
+/// An unauthenticated gateway must refuse to serve on a non-loopback
+/// address: anyone reaching the port could forge archive events and spend
+/// the operator's CloudWatch quota (wave-1 secure-defaults H1).
+#[tokio::test]
+async fn unauthenticated_non_loopback_listener_is_refused() {
+    let (gateway, _sink, _cw) = gw("", |_| {});
+    let err = serve_once(gateway, "0.0.0.0:0")
+        .await
+        .expect_err("AuthMode::None on 0.0.0.0 must be refused");
+    assert!(
+        matches!(
+            err,
+            s4logs_gateway::GatewayError::UnauthenticatedExposure { .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_loopback_listener_is_allowed() {
+    let (gateway, _sink, _cw) = gw("", |_| {});
+    serve_once(gateway, "127.0.0.1:0").await.unwrap();
+}
+
+#[tokio::test]
+async fn unauthenticated_non_loopback_listener_with_explicit_opt_in_is_allowed() {
+    let (gateway, _sink, _cw) = gw("", |cfg| cfg.allow_unauthenticated_non_loopback = true);
+    serve_once(gateway, "0.0.0.0:0").await.unwrap();
+}
+
+#[tokio::test]
+async fn sigv4_non_loopback_listener_is_allowed() {
+    let (gateway, _sink, _cw) = gw("", |cfg| {
+        cfg.auth = AuthMode::sigv4_single("AKIDEXAMPLE".to_owned(), "secret".to_owned());
+    });
+    serve_once(gateway, "0.0.0.0:0").await.unwrap();
+}
+
+#[test]
+fn exposure_check_classifies_addresses() {
+    use s4logs_gateway::is_loopback_bind;
+    for ok in [
+        "127.0.0.1:1",
+        "127.8.9.10:1",
+        "[::1]:1",
+        "[::ffff:127.0.0.1]:1",
+    ] {
+        assert!(is_loopback_bind(&ok.parse().unwrap()), "{ok} is loopback");
+    }
+    for bad in ["0.0.0.0:1", "[::]:1", "10.0.0.5:1", "[::ffff:10.0.0.5]:1"] {
+        assert!(!is_loopback_bind(&bad.parse().unwrap()), "{bad} is exposed");
+    }
+}
