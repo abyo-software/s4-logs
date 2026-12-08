@@ -167,7 +167,7 @@ pub enum KeyringError {
     Empty,
     #[error("duplicate access_key_id {0:?} in keyring")]
     DuplicateKeyId(String),
-    #[error("keyring entry {index}: {field} must be non-empty")]
+    #[error("keyring entry {index}: {field} must be non-empty (and not only whitespace)")]
     EmptyField {
         /// 1-based position of the offending entry.
         index: usize,
@@ -193,8 +193,9 @@ struct KeyringFileEntry {
 
 impl Keyring {
     /// Single static pair, no session token — the legacy
-    /// `--auth-access-key`/`--auth-secret` shape. Unvalidated, mirroring the
-    /// pre-keyring behavior exactly (an empty id simply never matches).
+    /// `--auth-access-key`/`--auth-secret` shape. Not validated here (the
+    /// constructor is infallible); the gateway's serve entry points call
+    /// [`Keyring::validate`] and refuse to start on blank credentials.
     pub fn single(access_key_id: impl Into<String>, secret_access_key: impl Into<String>) -> Self {
         Self {
             keys: BTreeMap::from([(
@@ -214,17 +215,7 @@ impl Keyring {
     ) -> Result<Self, KeyringError> {
         let mut keys = BTreeMap::new();
         for (index, (id, entry)) in entries.into_iter().enumerate() {
-            let index = index + 1;
-            let empty = |field| KeyringError::EmptyField { index, field };
-            if id.is_empty() {
-                return Err(empty("access_key_id"));
-            }
-            if entry.secret_access_key.is_empty() {
-                return Err(empty("secret_access_key"));
-            }
-            if entry.session_token.as_deref() == Some("") {
-                return Err(empty("session_token"));
-            }
+            check_entry(index + 1, &id, &entry)?;
             if keys.insert(id.clone(), entry).is_some() {
                 return Err(KeyringError::DuplicateKeyId(id));
             }
@@ -276,6 +267,19 @@ impl Keyring {
         Self::from_toml_str(&text)
     }
 
+    /// Re-check the invariants [`Keyring::from_entries`] enforces: at least
+    /// one entry and no empty / whitespace-only id, secret or token. Needed
+    /// for keyrings built with the infallible [`Keyring::single`].
+    pub fn validate(&self) -> Result<(), KeyringError> {
+        if self.keys.is_empty() {
+            return Err(KeyringError::Empty);
+        }
+        for (index, (id, entry)) in self.keys.iter().enumerate() {
+            check_entry(index + 1, id, entry)?;
+        }
+        Ok(())
+    }
+
     pub fn get(&self, access_key_id: &str) -> Option<&KeyEntry> {
         self.keys.get(access_key_id)
     }
@@ -287,6 +291,26 @@ impl Keyring {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
+}
+
+/// Reject empty or whitespace-only id / secret / session token (an empty
+/// secret yields a predictable signing key).
+fn check_entry(index: usize, id: &str, entry: &KeyEntry) -> Result<(), KeyringError> {
+    let empty = |field| KeyringError::EmptyField { index, field };
+    if id.trim().is_empty() {
+        return Err(empty("access_key_id"));
+    }
+    if entry.secret_access_key.trim().is_empty() {
+        return Err(empty("secret_access_key"));
+    }
+    if entry
+        .session_token
+        .as_deref()
+        .is_some_and(|t| t.trim().is_empty())
+    {
+        return Err(empty("session_token"));
+    }
+    Ok(())
 }
 
 /// Unix mode has group- or other-read bits set (0o044).
@@ -1092,6 +1116,31 @@ mod tests {
             Keyring::from_entries(std::iter::empty()),
             Err(KeyringError::Empty)
         ));
+    }
+
+    #[test]
+    fn keyring_whitespace_only_fields_rejected() {
+        for toml in [
+            "[[key]]\naccess_key_id = \"  \"\nsecret_access_key = \"s\"\n",
+            "[[key]]\naccess_key_id = \"AK\"\nsecret_access_key = \" \\t\"\n",
+            "[[key]]\naccess_key_id = \"AK\"\nsecret_access_key = \"s\"\nsession_token = \" \"\n",
+        ] {
+            assert!(
+                matches!(
+                    Keyring::from_toml_str(toml),
+                    Err(KeyringError::EmptyField { .. })
+                ),
+                "{toml:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn keyring_validate_rejects_blank_single_pair() {
+        assert!(Keyring::single("", "").validate().is_err());
+        assert!(Keyring::single("AK", " ").validate().is_err());
+        assert!(Keyring::single(" ", "s").validate().is_err());
+        Keyring::single("AK", "s").validate().unwrap();
     }
 
     #[test]

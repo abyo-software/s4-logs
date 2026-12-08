@@ -84,6 +84,10 @@ pub enum GatewayError {
          (GatewayConfig::auth) or explicitly opt in with allow_unauthenticated_non_loopback"
     )]
     UnauthenticatedExposure { addr: SocketAddr },
+    /// SigV4 is configured but the credentials are unusable (empty or
+    /// whitespace-only id / secret / token): refuse to start (fail closed).
+    #[error("refusing to serve: SigV4 credentials are invalid: {0}")]
+    InvalidCredentials(String),
 }
 
 /// `true` when `addr` only accepts connections from the local host
@@ -151,6 +155,7 @@ pub struct Gateway {
     buffers: Arc<BufferManager>,
     flush_interval: Duration,
     authenticated: bool,
+    credentials_error: Option<String>,
     allow_unauthenticated_non_loopback: bool,
 }
 
@@ -161,6 +166,12 @@ impl Gateway {
         forward: Arc<dyn CwForward>,
     ) -> Self {
         let authenticated = !matches!(cfg.auth, AuthMode::None);
+        // Validated here (Gateway::new is infallible) and reported by every
+        // serve entry point before binding.
+        let credentials_error = match &cfg.auth {
+            AuthMode::SigV4 { keyring } => keyring.validate().err().map(|e| e.to_string()),
+            AuthMode::None => None,
+        };
         let allow_unauthenticated_non_loopback = cfg.allow_unauthenticated_non_loopback;
         let buffers = Arc::new(BufferManager::new(
             BufferConfig {
@@ -185,6 +196,7 @@ impl Gateway {
             buffers,
             flush_interval: cfg.flush_interval,
             authenticated,
+            credentials_error,
             allow_unauthenticated_non_loopback,
         }
     }
@@ -193,6 +205,9 @@ impl Gateway {
     /// served: unauthenticated + non-loopback is refused unless explicitly
     /// allowed, and the allowed case is logged at ERROR on every start.
     fn check_exposure(&self, addr: SocketAddr) -> Result<(), GatewayError> {
+        if let Some(msg) = &self.credentials_error {
+            return Err(GatewayError::InvalidCredentials(msg.clone()));
+        }
         if self.authenticated || is_loopback_bind(&addr) {
             return Ok(());
         }

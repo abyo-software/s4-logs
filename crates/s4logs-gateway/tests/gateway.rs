@@ -1662,3 +1662,67 @@ fn exposure_check_classifies_addresses() {
         assert!(!is_loopback_bind(&bad.parse().unwrap()), "{bad} is exposed");
     }
 }
+
+/// Blank SigV4 credentials are configured-but-unusable: refuse to serve on
+/// any address (an empty secret yields a predictable signing key).
+#[tokio::test]
+async fn blank_sigv4_credentials_are_refused_on_every_bind() {
+    for bind in ["0.0.0.0:0", "127.0.0.1:0"] {
+        for (id, secret) in [("", ""), ("AK", ""), ("  ", "s")] {
+            let (gateway, _sink, _cw) = gw("", |cfg| {
+                cfg.auth = AuthMode::sigv4_single(id.to_owned(), secret.to_owned());
+            });
+            let err = serve_once(gateway, bind)
+                .await
+                .expect_err("blank credentials must fail closed");
+            assert!(
+                matches!(err, s4logs_gateway::GatewayError::InvalidCredentials(_)),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+}
+
+/// `Gateway::serve` (bind-by-address entry point) applies the same guard.
+#[tokio::test]
+async fn serve_entry_point_refuses_unauthenticated_non_loopback() {
+    let (gateway, _sink, _cw) = gw("", |_| {});
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        gateway.serve("0.0.0.0:0".parse().unwrap()),
+    )
+    .await
+    .unwrap()
+    .expect_err("must refuse before binding");
+    assert!(
+        matches!(
+            err,
+            s4logs_gateway::GatewayError::UnauthenticatedExposure { .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+/// `Gateway::serve_tls` applies the guard before touching the TLS config.
+#[tokio::test]
+async fn serve_tls_entry_point_refuses_unauthenticated_non_loopback() {
+    let (gateway, _sink, _cw) = gw("", |_| {});
+    let tls = s4logs_gateway::TlsConfig::Pem {
+        cert_path: "/nonexistent/cert.pem".into(),
+        key_path: "/nonexistent/key.pem".into(),
+    };
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        gateway.serve_tls("0.0.0.0:0".parse().unwrap(), tls),
+    )
+    .await
+    .unwrap()
+    .expect_err("must refuse before TLS setup");
+    assert!(
+        matches!(
+            err,
+            s4logs_gateway::GatewayError::UnauthenticatedExposure { .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+}
