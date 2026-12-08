@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     imply `--auth-mode sigv4` — before, without `--auth-mode sigv4` they
     were ignored with a warning and the gateway ran open.
     `--auth-mode none` together with credentials is now an error.
+  - empty or whitespace-only credentials (`S4LOGS_AUTH_SECRET=`, or a
+    keyring entry whose id/secret/token is only whitespace) are rejected
+    at startup; the library refuses to serve with blank SigV4 credentials
+    on any address (`GatewayError::InvalidCredentials`) and adds
+    `Keyring::validate`.
 
 ### Added
 
