@@ -38,6 +38,9 @@ Knobs (all optional):
 - `S4LOGS_VERSION=v0.3.0` — pin a release tag instead of latest.
 - `S4LOGS_INSTALL_DIR=/usr/local/bin` — install elsewhere (default
   `~/.local/bin`). The script `mkdir -p`s it and is safe to re-run.
+- `S4LOGS_DOC_DIR=...` — where the release's `LICENSE`, `NOTICE` and
+  `THIRD_PARTY_LICENSES.html` go (default: `share/doc/s4logs` next to the
+  install dir's parent, e.g. `~/.local/share/doc/s4logs`).
 
 The installer is POSIX `sh`, `set -eu`, checks for `curl`/`tar`/`sha256sum`
 (or `shasum`), verifies the checksum before extracting, and prints a PATH

@@ -31,6 +31,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
+# docs/THIRD_PARTY_LICENSES.html (copied into the runtime stage) is generated
+# for x86_64 / aarch64 only; refuse other architectures rather than ship an
+# image whose license disclosure may not match its binary.
+RUN case "$(uname -m)" in x86_64|aarch64) ;; \
+      *) echo "unsupported build architecture: $(uname -m) (x86_64/aarch64 only)" >&2; exit 1 ;; \
+    esac
 RUN cargo build --release -p s4logs-cli --bin s4logs
 
 # ---- runtime ----

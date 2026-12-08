@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (generated with `cargo about` from `about.toml` / `about.hbs`). It now ships
   in the release tarballs and in the Docker image at
   `/usr/share/doc/s4logs/`, next to `LICENSE` and `NOTICE`.
+  `scripts/install.sh` now installs the release's `LICENSE`, `NOTICE` and
+  `THIRD_PARTY_LICENSES.html` into `S4LOGS_DOC_DIR` (default
+  `<install dir>/../share/doc/s4logs`, e.g. `~/.local/share/doc/s4logs`)
+  instead of discarding them. The Docker build refuses architectures other
+  than x86_64 / aarch64 (the disclosure is generated for those).
   `scripts/check-third-party-licenses.sh` regenerates it and fails on any
   difference; CI and the release workflow run it.
 

@@ -59,6 +59,8 @@ jobs:
           tool: cargo-about@0.9.0
       - name: Check docs/THIRD_PARTY_LICENSES.html
         run: bash scripts/check-third-party-licenses.sh
+      - name: install.sh installs the license files (offline)
+        run: bash scripts/tests/install-docs.test.sh
 
   audit:
     name: supply-chain (deny + audit)
