@@ -53,12 +53,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   difference; CI and the release workflow run it.
 - The disclosure also carries what cargo-about alone omits
   (`scripts/third_party_notices.py`): NOTICE / COPYRIGHT / AUTHORS files
-  (including the repository-root NOTICE of git dependencies), the licenses of
-  code bundled inside crates (e.g. zstd, BoringSSL / AWS-LC parts), and each
+  (including the repository-root NOTICE of git dependencies), every license
+  file a crate ships that cargo-about did not reproduce (root files beyond the
+  selected license, and licenses of bundled code, e.g. zstd, BoringSSL / AWS-LC parts), and each
   crate's real license text where cargo-about fell back to a generic template
   with `<year>` placeholders. Crates that ship no license file get a reviewed
-  upstream copy under `third-party-licenses/<crate>-<version>/`; the check
-  fails when a new crate needs one.
+  upstream copy under `third-party-licenses/<crate>-<version>/`. Bundled
+  license files and any GPL/LGPL text must be listed with their SHA-256 in
+  `third-party-licenses/REVIEWED_BUNDLED` (`include`, or `omit` for an
+  alternative we do not elect, e.g. zstd's GPL-2.0); the check fails on a new
+  or changed one, or on a new crate without a usable license file.
 
 ### Changed
 
