@@ -58,6 +58,7 @@ render() {
   python3 scripts/third_party_notices.py "$out.json" "$out.base" third-party-licenses > "$out"
 }
 
+python3 scripts/third_party_notices.py --self-test >/dev/null
 render "$tmp/THIRD_PARTY_LICENSES.html" about.hbs "${ABOUT_ARGS[@]}"
 
 if [ "$mode" = "write" ]; then
