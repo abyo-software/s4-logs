@@ -7,7 +7,13 @@
 #     -e S4LOGS_BUCKET=my-bucket -e S4LOGS_ACCOUNT=123456789012 \
 #     -e AWS_REGION=us-east-1 \
 #     -e AWS_ACCESS_KEY_ID=... -e AWS_SECRET_ACCESS_KEY=... \
+#     -e S4LOGS_AUTH_ACCESS_KEY=<client key id> -e S4LOGS_AUTH_SECRET=<client secret> \
 #     s4logs serve --listen 0.0.0.0:8080
+#   The gateway refuses to start on a non-loopback address (0.0.0.0 inside
+#   the container) without SigV4 client credentials: set
+#   S4LOGS_AUTH_ACCESS_KEY + S4LOGS_AUTH_SECRET, or mount a keyring and set
+#   S4LOGS_AUTH_KEYRING. --insecure-allow-unauthenticated is the explicit,
+#   ERROR-logged opt-out for deployments authenticated by a proxy in front.
 # One-shot commands (drain / grep / restore / report) work the same way:
 #   docker run --rm -e S4LOGS_BUCKET=... -e S4LOGS_ACCOUNT=... s4logs \
 #     grep 'ERROR' --log-group /aws/lambda/foo --from 2026-06-01T00:00:00Z --to 2026-06-02T00:00:00Z
@@ -61,5 +67,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/s4logs"]
 # Default: Mode B gateway. --bucket/--account come from S4LOGS_BUCKET /
 # S4LOGS_ACCOUNT env vars (clap env fallback), credentials/region from the
-# standard AWS env chain.
+# standard AWS env chain. Client SigV4 credentials are required (see above):
+# S4LOGS_AUTH_ACCESS_KEY + S4LOGS_AUTH_SECRET, or S4LOGS_AUTH_KEYRING.
 CMD ["serve", "--listen", "0.0.0.0:8080", "--log-format", "json"]

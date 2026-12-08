@@ -4,23 +4,50 @@
 #   docker build -t s4logs .
 #   S4LOGS_BUCKET=my-bucket S4LOGS_ACCOUNT=123456789012 ./scripts/run-gateway-docker.sh
 #
-# Then point any CloudWatch Logs client at it (endpoint override):
+# The gateway requires SigV4 on any non-loopback listener (the container
+# listens on 0.0.0.0:8080). Pass the client key pair via
+# S4LOGS_AUTH_ACCESS_KEY / S4LOGS_AUTH_SECRET; if unset, this script
+# reuses ~/.s4logs-gateway-client.env (override: S4LOGS_AUTH_FILE) or
+# generates a random pair into that file (mode 0600) and prints the path.
+# The port is published on host loopback only; set S4LOGS_PUBLISH (e.g.
+# 0.0.0.0:8080) to expose it further.
+#
+# Then point any CloudWatch Logs client at it, signing with that key pair:
+#   export AWS_ACCESS_KEY_ID=$S4LOGS_AUTH_ACCESS_KEY AWS_SECRET_ACCESS_KEY=$S4LOGS_AUTH_SECRET
 #   aws logs create-log-group  --endpoint-url http://localhost:8080 --log-group-name /demo
 #   aws logs create-log-stream --endpoint-url http://localhost:8080 --log-group-name /demo --log-stream-name s1
 #   aws logs put-log-events    --endpoint-url http://localhost:8080 --log-group-name /demo \
 #     --log-stream-name s1 --log-events timestamp=$(date +%s000),message=hello
 #
-# AWS credentials/region come from the standard env chain; for LocalStack add
+# AWS credentials/region for the gateway's own S3/CloudWatch access come
+# from the standard env chain; for LocalStack add
 #   -e AWS_ENDPOINT_URL=http://host.docker.internal:4566
 set -euo pipefail
 
 : "${S4LOGS_BUCKET:?set S4LOGS_BUCKET (S3 bucket for the s4logs layout)}"
 : "${S4LOGS_ACCOUNT:?set S4LOGS_ACCOUNT (account partition label)}"
 
-exec docker run --rm -p 8080:8080 \
+creds_file="${S4LOGS_AUTH_FILE:-${HOME}/.s4logs-gateway-client.env}"
+if [[ ( -z "${S4LOGS_AUTH_ACCESS_KEY:-}" || -z "${S4LOGS_AUTH_SECRET:-}" ) && -f "$creds_file" ]]; then
+  # shellcheck disable=SC1090
+  source "$creds_file"
+  echo "using gateway client credentials from $creds_file" >&2
+fi
+if [[ -z "${S4LOGS_AUTH_ACCESS_KEY:-}" || -z "${S4LOGS_AUTH_SECRET:-}" ]]; then
+  S4LOGS_AUTH_ACCESS_KEY="S4LOGS$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
+  S4LOGS_AUTH_SECRET="$(od -An -N30 -tx1 /dev/urandom | tr -d ' \n')"
+  (umask 077 && printf 'S4LOGS_AUTH_ACCESS_KEY=%s\nS4LOGS_AUTH_SECRET=%s\n' \
+    "$S4LOGS_AUTH_ACCESS_KEY" "$S4LOGS_AUTH_SECRET" > "$creds_file")
+  echo "generated gateway client credentials -> $creds_file (mode 0600)" >&2
+fi
+export S4LOGS_AUTH_ACCESS_KEY S4LOGS_AUTH_SECRET
+
+exec docker run --rm -p "${S4LOGS_PUBLISH:-127.0.0.1:8080}:8080" \
   -e S4LOGS_BUCKET \
   -e S4LOGS_ACCOUNT \
   -e S4LOGS_PREFIX \
+  -e S4LOGS_AUTH_ACCESS_KEY \
+  -e S4LOGS_AUTH_SECRET \
   -e AWS_REGION \
   -e AWS_ENDPOINT_URL \
   -e AWS_ACCESS_KEY_ID \
