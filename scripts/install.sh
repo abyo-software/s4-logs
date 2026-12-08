@@ -8,11 +8,15 @@
 #   - resolves the release tag (latest via GitHub API, or $S4LOGS_VERSION)
 #   - downloads the matching tar.gz + .sha256, verifies the checksum
 #   - extracts the s4logs binary into an install dir, chmod +x
+#   - installs the release's license files (LICENSE, NOTICE and, from the
+#     first release that ships it, THIRD_PARTY_LICENSES.html) into a doc dir
 #   - prints the installed version and a next-step hint
 #
 # Env overrides:
 #   S4LOGS_VERSION       pin a release tag (e.g. v0.3.0). Default: latest.
 #   S4LOGS_INSTALL_DIR   target dir. Default: ~/.local/bin
+#   S4LOGS_DOC_DIR       license/doc dir. Default: <parent of install dir>/share/doc/s4logs
+#                        (~/.local/share/doc/s4logs, /usr/local/share/doc/s4logs, ...)
 #
 # Idempotent: re-running re-downloads and overwrites the binary in place.
 set -eu
@@ -86,6 +90,9 @@ fi
 
 # --- install dir ---------------------------------------------------------------
 INSTALL_DIR="${S4LOGS_INSTALL_DIR:-${HOME}/.local/bin}"
+# License files go next to the install prefix: <prefix>/bin -> <prefix>/share/doc/s4logs.
+INSTALL_DIR_TRIMMED="${INSTALL_DIR%/}"
+DOC_DIR="${S4LOGS_DOC_DIR:-$(dirname "$INSTALL_DIR_TRIMMED")/share/doc/s4logs}"
 
 # --- download + verify ---------------------------------------------------------
 STAGE="s4logs-${VERSION}-${TARGET}"
@@ -126,8 +133,22 @@ DEST="${INSTALL_DIR}/s4logs"
 cp "$SRC_BIN" "$DEST" || err "failed to install to ${DEST} (permission? set S4LOGS_INSTALL_DIR)"
 chmod +x "$DEST"
 
+# License files from the release (the third-party crate licenses must travel
+# with the binary). THIRD_PARTY_LICENSES.html is absent from releases that
+# predate it, so only LICENSE and NOTICE are required.
+mkdir -p "$DOC_DIR" || err "cannot create doc dir: ${DOC_DIR} (set S4LOGS_DOC_DIR)"
+for doc in LICENSE NOTICE THIRD_PARTY_LICENSES.html; do
+  if [ -f "${TMP}/${STAGE}/${doc}" ]; then
+    cp "${TMP}/${STAGE}/${doc}" "${DOC_DIR}/${doc}" \
+      || err "failed to install ${doc} to ${DOC_DIR} (set S4LOGS_DOC_DIR)"
+  elif [ "$doc" != THIRD_PARTY_LICENSES.html ]; then
+    err "archive did not contain ${STAGE}/${doc}"
+  fi
+done
+
 # --- report --------------------------------------------------------------------
 printf 'install.sh: installed s4logs -> %s\n' "$DEST" >&2
+printf 'install.sh: license files -> %s\n' "$DOC_DIR" >&2
 INSTALLED_VERSION="$("$DEST" --version 2>/dev/null || echo 's4logs (version check failed)')"
 printf '\n  %s\n\n' "$INSTALLED_VERSION"
 
