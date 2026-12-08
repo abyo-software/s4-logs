@@ -65,6 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If you set `S4LOGS_AUTH_*` or `--auth-*` credentials without
   `--auth-mode sigv4`, SigV4 is now enforced: unsigned clients get
   `403`.
+- `scripts/run-gateway-docker.sh` now publishes the port on host
+  loopback only (`S4LOGS_PUBLISH=0.0.0.0:8080` to widen) and, unless
+  `S4LOGS_AUTH_ACCESS_KEY`/`S4LOGS_AUTH_SECRET` are set, reuses or
+  generates a client key pair in `~/.s4logs-gateway-client.env`
+  (`S4LOGS_AUTH_FILE` to override; must be owned by you, mode 0600).
 - `GatewayConfig` has a new public field; struct literals that do not use
   `..Default::default()` must add
   `allow_unauthenticated_non_loopback: false`.
