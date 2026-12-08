@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The Mode B gateway no longer runs unauthenticated on network
+  addresses.** Previously `s4logs serve` defaulted to `--listen
+  0.0.0.0:8080` with no authentication, and the Docker image /
+  `scripts/run-gateway-docker.sh` hard-coded that bind: anyone who could
+  reach the port could write forged (including backdated) events into
+  the archive, forward events to CloudWatch on the operator's AWS
+  credentials, and enumerate log groups/streams. Now:
+  - the default `--listen` is `127.0.0.1:8080`;
+  - a non-loopback `--listen` without SigV4 credentials exits 2 at
+    startup (`s4logs_gateway::Gateway` enforces the same rule as
+    `GatewayError::UnauthenticatedExposure`);
+  - credentials (`--auth-keyring`, `--auth-access-key`/`--auth-secret`,
+    `S4LOGS_AUTH_KEYRING`, `S4LOGS_AUTH_ACCESS_KEY`/`S4LOGS_AUTH_SECRET`)
+    imply `--auth-mode sigv4` — before, without `--auth-mode sigv4` they
+    were ignored with a warning and the gateway ran open.
+    `--auth-mode none` together with credentials is now an error.
+
+### Added
+
+- `serve --insecure-allow-unauthenticated` — explicit opt-in to serve
+  without authentication on a non-loopback address (for a proxy that
+  authenticates every request). Logged at ERROR on every start; rejected
+  together with credentials. Library: `GatewayConfig::
+  allow_unauthenticated_non_loopback`, `s4logs_gateway::is_loopback_bind`.
+- `S4LOGS_AUTH_KEYRING` env fallback for `serve --auth-keyring`.
+
+### Upgrading
+
+- If you run `s4logs serve` on a non-loopback address (including the
+  Docker image, whose CMD binds `0.0.0.0:8080`), give it client
+  credentials — `S4LOGS_AUTH_ACCESS_KEY` + `S4LOGS_AUTH_SECRET`, or a
+  keyring via `S4LOGS_AUTH_KEYRING` — and configure your agents/SDKs to
+  sign with them. Without credentials the gateway exits 2 with an
+  explanatory error.
+- If you relied on the old `0.0.0.0:8080` **default** (no `--listen`),
+  the gateway now binds loopback only: pass `--listen 0.0.0.0:8080`
+  explicitly.
+- If you set `S4LOGS_AUTH_*` or `--auth-*` credentials without
+  `--auth-mode sigv4`, SigV4 is now enforced: unsigned clients get
+  `403`.
+- `GatewayConfig` has a new public field; struct literals that do not use
+  `..Default::default()` must add
+  `allow_unauthenticated_non_loopback: false`.
+
 ## [1.2.0] — 2026-07-14
 
 Hardening + continuous-archiving wave. **No on-disk format change** — the

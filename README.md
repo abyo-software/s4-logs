@@ -215,6 +215,7 @@ successful tick) and Prometheus `/metrics`
 ### Run the bypass gateway (Mode B)
 
 ```console
+export S4LOGS_AUTH_ACCESS_KEY=<client key id> S4LOGS_AUTH_SECRET=<client secret>
 s4logs serve --listen 0.0.0.0:8080 \
   --bucket my-archive-bucket --prefix s4logs --account 123456789012 \
   --routing-config routing.toml --flush-bytes 8MiB --flush-interval 60s \
@@ -222,11 +223,21 @@ s4logs serve --listen 0.0.0.0:8080 \
 ```
 
 `--wal-dir` makes acknowledged events crash-durable (fsync before the ack,
-replay on restart — at-least-once). To require signed requests, add
-`--auth-mode sigv4` with `S4LOGS_AUTH_ACCESS_KEY` / `S4LOGS_AUTH_SECRET`;
-agents and SDKs already sign, so no client change is needed beyond matching
-credentials. For more than one client credential — or operator-issued
-session-token triples — use `--auth-keyring keys.toml` instead:
+replay on restart — at-least-once).
+
+**Authentication is required off loopback.** The default `--listen` is
+`127.0.0.1:8080` and may run unauthenticated for local use. Any
+non-loopback address (such as `0.0.0.0:8080`) refuses to start (exit 2)
+unless SigV4 client credentials are configured: `S4LOGS_AUTH_ACCESS_KEY` /
+`S4LOGS_AUTH_SECRET` (or `--auth-access-key` / `--auth-secret`), or a
+keyring. Configured credentials imply `--auth-mode sigv4`; passing
+`--auth-mode none` together with credentials is an error. Agents and SDKs
+already sign, so no client change is needed beyond matching credentials.
+The only escape hatch is `--insecure-allow-unauthenticated`, for
+deployments where a component in front authenticates every request; it is
+logged at ERROR on every start. For more than one client credential — or
+operator-issued session-token triples — use `--auth-keyring keys.toml`
+(or `S4LOGS_AUTH_KEYRING`) instead:
 
 ```toml
 [[key]]
@@ -539,14 +550,15 @@ anyone, not just us. S4 Logs handles this honestly:
 
 ## Limitations (read before deploying)
 
-- **SigV4 verification is opt-in and static.** `--auth-mode sigv4`
-  verifies incoming signatures against one static key pair, or several via
-  `--auth-keyring` (each entry optionally carrying an operator-issued
-  session token, verified as a static value). There is still no IAM/STS
-  integration — the gateway cannot validate AWS-issued temporary
-  credentials offline — and no presigned URLs. Default remains no
-  verification: then run it behind TLS and a network boundary (security
-  group / private subnet / mTLS mesh).
+- **SigV4 verification is static.** SigV4 verifies incoming signatures
+  against one static key pair, or several via `--auth-keyring` (each entry
+  optionally carrying an operator-issued session token, verified as a
+  static value). There is still no IAM/STS integration — the gateway
+  cannot validate AWS-issued temporary credentials offline — and no
+  presigned URLs. It is required on every non-loopback listener unless
+  `--insecure-allow-unauthenticated` is given. Plaintext HTTP still
+  exposes request bodies on the wire: add TLS (`--tls-cert`/`--tls-key` or
+  `--acme-*`) outside a trusted network.
 - **Durability is opt-in via `--wal-dir`.** With it, events are fsynced
   before the ack and replayed on restart (at-least-once: duplicates are
   possible after a crash, never silent loss). The segment file *and* its

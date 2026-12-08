@@ -182,13 +182,18 @@ action = "cloudwatch"
 - 起動時 replay: 残存 segment を buffer に積み直してから listen 開始。壊れた末尾行
   (torn write) は warn して skip。WAL 無効時は従来挙動 (README の Limitations は維持)。
 
-### 11.2 Gateway 認証 (opt-in, `--auth-mode none|sigv4`)
+### 11.2 Gateway 認証 (`--auth-mode none|sigv4`, loopback 以外は sigv4 必須)
 
 - sigv4: `--auth-access-key` / `--auth-secret` (または env) の static credential 1 組に
   対する受信 SigV4 検証 (Authorization header 分解 → 正規リクエスト再構築 → 署名比較、
   clock skew ±15 分、UNSIGNED-PAYLOAD と x-amz-content-sha256 両対応)。
 - 失敗 → 403 `{"__type":"InvalidSignatureException"}`。/health /ready /metrics は検証外。
-- default は none (P1 互換)。
+- default (wave-1 secure-defaults 以降): `--listen` は `127.0.0.1:8080`。`--auth-mode`
+  省略時は credential (`--auth-keyring` / `--auth-access-key` / `--auth-secret` /
+  `S4LOGS_AUTH_*`) があれば sigv4、無ければ none。`--auth-mode none` + credential は
+  起動エラー。none は loopback bind でのみ許可され、non-loopback では
+  `--insecure-allow-unauthenticated` (毎起動 ERROR log、credential と併用不可) を明示しない限り
+  起動拒否 (CLI は exit 2、library は `GatewayError::UnauthenticatedExposure`)。
 
 ### 11.3 grep / restore / report (CLI)
 

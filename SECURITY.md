@@ -72,19 +72,36 @@ data older than the new retention. The design makes that fail-closed:
 
 ### Gateway authentication
 
-The Mode B gateway's SigV4 verification is **opt-in and default-off**
-(`--auth-mode sigv4`, one static key pair). The default is no signature
-verification, which is safe **only** behind a network boundary (TLS +
-security group / private subnet / mTLS mesh) — this is stated in the
-README Limitations and is the operator's responsibility. There is no IAM
-integration, no session tokens, and no presigned-URL support; multi-tenant
-auth is out of scope for the OSS core.
+The Mode B gateway (`s4logs serve`) verifies SigV4 signatures against
+static operator-issued credentials: a single key pair
+(`--auth-access-key`/`--auth-secret` or `S4LOGS_AUTH_ACCESS_KEY` /
+`S4LOGS_AUTH_SECRET`) or a TOML keyring (`--auth-keyring` /
+`S4LOGS_AUTH_KEYRING`) holding several key pairs, each optionally with an
+operator-issued session token compared as a static value (since 1.2.0).
+
+Secure by default (unreleased; first release after 1.2.0):
+
+- The default listen address is `127.0.0.1:8080`. Unauthenticated serving
+  is allowed **only on loopback**; a non-loopback `--listen` without
+  credentials refuses to start.
+- Configured credentials imply `--auth-mode sigv4`; `--auth-mode none`
+  together with credentials, or an incomplete key pair, is a startup
+  error — credentials are never silently ignored.
+- `--insecure-allow-unauthenticated` is the explicit opt-out for
+  deployments where a component in front authenticates every request. It
+  is logged at ERROR on every start and cannot be combined with
+  credentials.
+
+There is no IAM/STS integration (the gateway cannot validate AWS-issued
+temporary credentials offline) and no presigned-URL support; multi-tenant
+auth is out of scope for the OSS core. Plaintext HTTP exposes request
+bodies on the wire — enable TLS outside a trusted network.
 
 S4 Logs does **not** provide:
 
 - End-to-end encryption of the archive (use `SSE-S3` / `SSE-KMS` on the
   backend bucket).
-- Authentication beyond the optional single-key SigV4 check above.
+- Authentication beyond the static-credential SigV4 check above.
 - Multi-account / AWS Organizations isolation (planned commercial tier).
 
 ## Fuzz & audit posture
