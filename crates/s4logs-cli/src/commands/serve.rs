@@ -293,9 +293,12 @@ fn check_exposure(args: &ServeArgs, auth: &AuthMode) -> Result<(), UsageError> {
             ));
         }
         if is_loopback_bind(&args.listen) {
-            tracing::warn!(
+            // ERROR on every start whenever the opt-out is accepted, even
+            // where it is currently a no-op (loopback).
+            tracing::error!(
                 listen = %args.listen,
-                "--insecure-allow-unauthenticated has no effect on a loopback listener"
+                "--insecure-allow-unauthenticated is set (no effect on this loopback \
+                 listener; a non-loopback --listen would serve WITHOUT authentication)"
             );
         }
         return Ok(());

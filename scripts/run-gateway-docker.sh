@@ -13,6 +13,7 @@
 # 0.0.0.0:8080) to expose it further.
 #
 # Then point any CloudWatch Logs client at it, signing with that key pair:
+#   source ~/.s4logs-gateway-client.env   # (or your S4LOGS_AUTH_FILE)
 #   export AWS_ACCESS_KEY_ID=$S4LOGS_AUTH_ACCESS_KEY AWS_SECRET_ACCESS_KEY=$S4LOGS_AUTH_SECRET
 #   aws logs create-log-group  --endpoint-url http://localhost:8080 --log-group-name /demo
 #   aws logs create-log-stream --endpoint-url http://localhost:8080 --log-group-name /demo --log-stream-name s1
@@ -29,6 +30,11 @@ set -euo pipefail
 
 creds_file="${S4LOGS_AUTH_FILE:-${HOME}/.s4logs-gateway-client.env}"
 if [[ ( -z "${S4LOGS_AUTH_ACCESS_KEY:-}" || -z "${S4LOGS_AUTH_SECRET:-}" ) && -f "$creds_file" ]]; then
+  mode="$(stat -c '%a' "$creds_file")"
+  if [[ "$(stat -c '%u' "$creds_file")" != "$(id -u)" || $(( 8#$mode & 8#077 )) -ne 0 ]]; then
+    echo "refusing to use $creds_file: must be owned by you with mode 0600 (is $mode)" >&2
+    exit 1
+  fi
   # shellcheck disable=SC1090
   source "$creds_file"
   echo "using gateway client credentials from $creds_file" >&2
@@ -36,9 +42,15 @@ fi
 if [[ -z "${S4LOGS_AUTH_ACCESS_KEY:-}" || -z "${S4LOGS_AUTH_SECRET:-}" ]]; then
   S4LOGS_AUTH_ACCESS_KEY="S4LOGS$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
   S4LOGS_AUTH_SECRET="$(od -An -N30 -tx1 /dev/urandom | tr -d ' \n')"
-  (umask 077 && printf 'S4LOGS_AUTH_ACCESS_KEY=%s\nS4LOGS_AUTH_SECRET=%s\n' \
-    "$S4LOGS_AUTH_ACCESS_KEY" "$S4LOGS_AUTH_SECRET" > "$creds_file")
+  # Write a fresh 0600 file and rename it into place, so an existing file's
+  # (possibly wider) mode is never reused for the new secret.
+  tmp_file="$(umask 077 && mktemp "${creds_file}.XXXXXX")"
+  printf 'S4LOGS_AUTH_ACCESS_KEY=%s\nS4LOGS_AUTH_SECRET=%s\n' \
+    "$S4LOGS_AUTH_ACCESS_KEY" "$S4LOGS_AUTH_SECRET" > "$tmp_file"
+  chmod 0600 "$tmp_file"
+  mv -f "$tmp_file" "$creds_file"
   echo "generated gateway client credentials -> $creds_file (mode 0600)" >&2
+  echo "clients: source $creds_file, then sign with that key pair" >&2
 fi
 export S4LOGS_AUTH_ACCESS_KEY S4LOGS_AUTH_SECRET
 
