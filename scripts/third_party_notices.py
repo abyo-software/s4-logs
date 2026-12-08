@@ -9,7 +9,8 @@ misses three things this script adds, deterministically, as a final section:
 
 1. Attribution files (NOTICE*, COPYRIGHT*, AUTHORS*) shipped by a crate,
    including at the repository root of git dependencies (Apache-2.0 4(d)).
-2. Every license file a crate ships: at its root (cargo-about keeps only the
+2. Every license file a crate ships outside test/example/fixture/bench
+   directories (those are not linked into the binaries): at its root (cargo-about keeps only the
    texts of the license it selects, so files covering bundled parts, e.g.
    zstd-sys's LICENSE.BSD-3-Clause for its pregenerated bindings, would be
    lost) and below it (bundled code/data, e.g. vendored C libraries).
@@ -82,7 +83,9 @@ MARKERS = {
     "Zlib": (["altered source versions must be plainly marked"], []),
 }
 PLACEHOLDER = re.compile(r"<(year|owner|copyright holders?|organization)>", re.I)
-NOT_ELECTED = re.compile(r"GNU (LESSER |LIBRARY )?GENERAL PUBLIC LICENSE")
+NOT_ELECTED = re.compile(
+    r"GNU (LESSER |LIBRARY |AFFERO )?GENERAL PUBLIC LICENSE|\b(A|L)?GPL-[0-9]", re.I
+)
 
 
 def norm(text):
@@ -181,10 +184,12 @@ def main():
     def add(key, label, path, rel=None):
         text = read(path)
         n = norm(text)
-        if rel is not None:  # a license file: bundled or GPL ones need review
+        if rel is not None:  # bundled license files and any GPL text need review
             with open(path, "rb") as f:
                 digest = hashlib.sha256(f.read()).hexdigest()
-            bundled = os.sep in rel or not STANDARD_ROOT.match(os.path.basename(rel))
+            name = os.path.basename(rel)
+            is_license = bool(LICENSE.match(name)) or rel.startswith(("LICENSES/", "LICENCES/"))
+            bundled = is_license and (os.sep in rel or not STANDARD_ROOT.match(name))
             if bundled or NOT_ELECTED.search(text):
                 decision = reviewed.get((key[0], rel, digest))
                 if decision is None:
@@ -220,8 +225,8 @@ def main():
                 path = os.path.join(dirpath, name)
                 rel = os.path.relpath(path, root)
                 if ATTRIBUTION.match(name):
-                    add(key, rel, path)
-                elif LICENSE.match(name):
+                    add(key, rel, path, rel)
+                elif LICENSE.match(name) or re.match(r"(?i)licen[cs]es/[^/]+$", rel):
                     if add(key, rel, path, rel) and not nested:
                         text = read(path)
                         for lic_id in fallback.get(key, ()):
@@ -232,7 +237,7 @@ def main():
             for name in sorted(os.listdir(groot)):
                 path = os.path.join(groot, name)
                 if os.path.isfile(path) and ATTRIBUTION.match(name):
-                    add(key, "(repository root) " + name, path)
+                    add(key, "(repository root) " + name, path, name)
         vdir = os.path.join(vendored_dir, "%s-%s" % key)
         open_ids = [i for i in fallback.get(key, ()) if key + (i,) not in resolved]
         if open_ids and os.path.isdir(vdir):
