@@ -20,6 +20,10 @@ misses three things this script adds, deterministically, as a final section:
    VENDORED_DIR/<name>-<version>/ (LICENSE* plus a SOURCE file naming the
    upstream URL). Otherwise this script fails.
 
+Every bundled (nested) license file must be listed, after review, in
+VENDORED_DIR/REVIEWED_BUNDLED as `<crate> <relative path>  # note`; a new one
+fails the run so its terms get looked at before it ships.
+
 Texts identical (whitespace-normalised) to one already in the cargo-about
 output are skipped; identical files from several crates are shown once with
 every crate listed. GPL/LGPL texts are skipped:
@@ -87,6 +91,14 @@ def main():
                 key = (use["crate"]["name"], use["crate"]["version"])
                 fallback.setdefault(key, set()).add(lic["id"])
 
+    reviewed = set()
+    with open(os.path.join(vendored_dir, "REVIEWED_BUNDLED"), encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].split()
+            if line:
+                reviewed.add((line[0], line[1]))
+    unreviewed = []
+
     entries = {}  # normalised text -> {"text": str, "uses": [(name, version, label)]}
     resolved = set()
 
@@ -123,6 +135,8 @@ def main():
                 if ATTRIBUTION.match(name):
                     add(key, rel, path)
                 elif LICENSE.match(name) and (nested or conjunctive or key in fallback):
+                    if nested and (key[0], rel) not in reviewed:
+                        unreviewed.append("%s %s %s" % (key[0], key[1], rel))
                     if add(key, rel, path) and not nested:
                         resolved.add(key)
         groot = git_checkout_root(pkg["manifest_path"], pkg.get("source"))
@@ -139,6 +153,13 @@ def main():
                     if add(key, "%s (upstream copy from %s)" % (name, source),
                            os.path.join(vdir, name)):
                         resolved.add(key)
+
+    if unreviewed:
+        sys.exit(
+            "error: unreviewed bundled license files (review their terms, then add "
+            "`<crate> <path>` to %s/REVIEWED_BUNDLED): %s"
+            % (vendored_dir, ", ".join(unreviewed))
+        )
 
     missing = sorted(k for k in fallback if k not in resolved)
     if missing:
