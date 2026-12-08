@@ -1,6 +1,7 @@
 # License files that need an explicit review before they ship: every license
-# file nested inside a shipped crate (bundled code/data) and every GPL/LGPL
-# text anywhere. Checked by scripts/third_party_notices.py; a file that is
+# file nested inside a shipped crate (bundled code/data), root license files
+# with a non-conventional name (e.g. LICENSE-BoringSSL, LICENSE-THIRD-PARTY)
+# and every GPL/LGPL text anywhere. Checked by scripts/third_party_notices.py; a file that is
 # not listed (new crate, new path or changed content) fails the license check.
 #
 # Format: <crate> <path relative to the crate root> <sha256> include|omit  # note
@@ -14,3 +15,14 @@ ring third_party/fiat/LICENSE 9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969
 tracing-core src/spin/LICENSE 58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79 include  # vendored spin: MIT
 zstd-sys zstd/COPYING f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505 omit  # Zstandard GPL-2.0 alternative; we use zstd under BSD-3-Clause (zstd/LICENSE)
 zstd-sys zstd/LICENSE 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8 include  # Zstandard: BSD-3-Clause (elected)
+atomic-waker LICENSE-THIRD-PARTY 6226d0632e2e1a80c23597e964da9812ae193c535fe058154afb034e94167aa5 include  # notices of code derived from tokio/futures (MIT)
+blake3 LICENSE_A2 00fcc7a934ddbc9ece2a7cc063ac788e284b703b1d705ccbba72d462aa97921e include  # Apache-2.0 alternative text
+blake3 LICENSE_A2LLVM a5695f57ea0c221e0e8b7d784ff774c35e88c3d3270353646a925880bb3492cc include  # Apache-2.0 WITH LLVM-exception alternative text
+constant_time_eq LICENSE-MIT0 9a3aeb3f63659c4c6302d315e1d98784d1e8559858a47ff9562e091bb922d28d include  # MIT-0 alternative text
+futures-lite LICENSE-THIRD-PARTY 6226d0632e2e1a80c23597e964da9812ae193c535fe058154afb034e94167aa5 include  # notices of code derived from tokio/futures (MIT)
+linux-raw-sys LICENSE-Apache-2.0_WITH_LLVM-exception 268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5 include  # Apache-2.0 WITH LLVM-exception alternative text
+matchit LICENSE.httprouter 162ce11ad71338d0a0c6ebaf5c48af72c6ae237b468859d3656fe2d9ed3f3a85 include  # BSD-3-Clause, routing code derived from Go httprouter
+parking LICENSE-THIRD-PARTY 9a6d7a3c1b8edcc706c4b6c37f8dae9a77f02c7f9051df603f975db136b55419 include  # notices of code derived from Rust std (MIT/Apache-2.0)
+ring LICENSE-BoringSSL 005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d include  # BoringSSL-derived code: Apache-2.0 / ISC / OpenSSL notices
+ring LICENSE-other-bits f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f include  # ISC for the non-BoringSSL parts
+rustix LICENSE-Apache-2.0_WITH_LLVM-exception 268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5 include  # Apache-2.0 WITH LLVM-exception alternative text

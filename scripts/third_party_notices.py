@@ -20,8 +20,9 @@ misses three things this script adds, deterministically, as a final section:
    VENDORED_DIR/<name>-<version>/ (LICENSE* plus a SOURCE file naming the
    upstream URL). Otherwise this script fails.
 
-Every bundled (nested) license file, and every GPL/LGPL text anywhere, must
-be listed after review in VENDORED_DIR/REVIEWED_BUNDLED as
+Every bundled license file (nested below the crate root, or at the root
+under a non-conventional name such as LICENSE-BoringSSL), and every GPL/LGPL
+text anywhere, must be listed after review in VENDORED_DIR/REVIEWED_BUNDLED as
 `<crate> <relative path> <sha256> include|omit  # note` (`omit` only for an
 alternative license we do not elect, e.g. zstd's GPL-2.0). A new or changed
 file fails the run so its terms get looked at before it ships.
@@ -39,7 +40,16 @@ import re
 import sys
 
 ATTRIBUTION = re.compile(r"^(NOTICE|COPYRIGHT|AUTHORS)", re.I)
-LICENSE = re.compile(r"^(LICEN[CS]E|COPYING)", re.I)
+LICENSE = re.compile(r"^(LICEN[CS]E|COPYING|UNLICENSE)", re.I)
+# Root license files with one of these conventional names are the crate's
+# own license texts; any other root name (LICENSE-BoringSSL,
+# LICENSE-THIRD-PARTY, ...) usually covers bundled code and needs review.
+STANDARD_ROOT = re.compile(
+    r"^(LICEN[CS]E|COPYING|UNLICENSE)"
+    r"([-._ ]?(MIT|APACHE|APACHE-2\.0|APACHE2|ZLIB|BSD|BSD-2-CLAUSE|BSD-3-CLAUSE|ISC"
+    r"|0BSD|BSL|BSL-1\.0|BOOST|UNICODE|MPL|MPL-2\.0|CC0|UNLICENSE))?(\.(md|txt))?$",
+    re.I,
+)
 SKIP_DIRS = re.compile(r"/(tests?|testdata|test_data|fixtures|benches|examples|target)/")
 # Licenses whose canonical text has no copyright-holder line: a generic
 # template is a complete copy of the license.
@@ -109,11 +119,11 @@ def main():
     def add(key, label, path, rel=None):
         text = read(path)
         n = norm(text)
-        if rel is not None:  # a license file: nested or GPL ones need review
+        if rel is not None:  # a license file: bundled or GPL ones need review
             with open(path, "rb") as f:
                 digest = hashlib.sha256(f.read()).hexdigest()
-            nested = os.sep in rel
-            if nested or NOT_ELECTED.search(text):
+            bundled = os.sep in rel or not STANDARD_ROOT.match(os.path.basename(rel))
+            if bundled or NOT_ELECTED.search(text):
                 decision = reviewed.get((key[0], rel, digest))
                 if decision is None:
                     unreviewed.append("%s %s %s %s" % (key[0], rel, digest, key[1]))

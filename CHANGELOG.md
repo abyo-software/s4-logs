@@ -59,7 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   crate's real license text where cargo-about fell back to a generic template
   with `<year>` placeholders. Crates that ship no license file get a reviewed
   upstream copy under `third-party-licenses/<crate>-<version>/`. Bundled
-  license files and any GPL/LGPL text must be listed with their SHA-256 in
+  license files (nested ones, and root files with a non-conventional name
+  such as `LICENSE-BoringSSL`) and any GPL/LGPL text must be listed with
+  their SHA-256 in
   `third-party-licenses/REVIEWED_BUNDLED` (`include`, or `omit` for an
   alternative we do not elect, e.g. zstd's GPL-2.0); the check fails on a new
   or changed one, or on a new crate without a usable license file.
