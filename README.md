@@ -664,6 +664,7 @@ cargo test -p s4logs-e2e --release -- --ignored bench --nocapture   # bench tabl
 cargo test -p s4logs-core --test fuzz_bolero   # fuzz targets, test mode
 cargo bench -p s4logs-core -- --quick          # criterion benches
 docker build -t s4logs .                        # 176 MB runtime image
+./scripts/check-third-party-licenses.sh         # license disclosure up to date (--write to regenerate; needs cargo-about 0.9.0)
 ```
 
 Workspace crates: `s4logs-core` (format + S3 layout + read path),
@@ -673,7 +674,10 @@ Workspace crates: `s4logs-core` (format + S3 layout + read path),
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Licenses of the
+third-party crates compiled into `s4logs` are in
+[docs/THIRD_PARTY_LICENSES.html](docs/THIRD_PARTY_LICENSES.html) (also shipped
+in release tarballs and at `/usr/share/doc/s4logs/` in the Docker image).
 
 Amazon CloudWatch, Amazon S3 and AWS are trademarks of Amazon.com, Inc. or
 its affiliates. S4 Logs is not affiliated with, endorsed by, or sponsored

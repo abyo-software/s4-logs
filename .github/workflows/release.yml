@@ -24,8 +24,25 @@ permissions:
   contents: write # create the release + upload assets
 
 jobs:
+  # Refuse to cut a release whose bundled third-party license disclosure
+  # (docs/THIRD_PARTY_LICENSES.html, packaged into every tarball) no longer
+  # matches Cargo.lock.
+  third-party-licenses:
+    name: third-party license disclosure up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-about
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.0
+      - name: Check docs/THIRD_PARTY_LICENSES.html
+        run: bash scripts/check-third-party-licenses.sh
+
   build:
     name: build ${{ matrix.target }}
+    needs: third-party-licenses
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -72,7 +89,7 @@ jobs:
           # host can't read the cross-built aarch64 ELF).
           STAGE="s4logs-${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE"
-          cp "$BIN" LICENSE NOTICE README.md "$STAGE/"
+          cp "$BIN" LICENSE NOTICE README.md docs/THIRD_PARTY_LICENSES.html "$STAGE/"
           tar czf "${STAGE}.tar.gz" "$STAGE"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
       - uses: actions/upload-artifact@v6

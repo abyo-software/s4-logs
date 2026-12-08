@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   together with credentials. Library: `GatewayConfig::
   allow_unauthenticated_non_loopback`, `s4logs_gateway::is_loopback_bind`.
 - `S4LOGS_AUTH_KEYRING` env fallback for `serve --auth-keyring`.
+- Third-party license disclosure: `docs/THIRD_PARTY_LICENSES.html` lists the
+  license texts of every Rust crate compiled into the `s4logs` binary
+  (generated with `cargo about` from `about.toml` / `about.hbs`). It now ships
+  in the release tarballs and in the Docker image at
+  `/usr/share/doc/s4logs/`, next to `LICENSE` and `NOTICE`.
+  `scripts/check-third-party-licenses.sh` regenerates it and fails on any
+  difference; CI and the release workflow run it.
 
 ### Changed
 

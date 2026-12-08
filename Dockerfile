@@ -52,7 +52,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/src/s4logs/target/release/s4logs /usr/local/bin/s4logs
-COPY LICENSE NOTICE /usr/share/doc/s4logs/
+COPY LICENSE NOTICE docs/THIRD_PARTY_LICENSES.html /usr/share/doc/s4logs/
 
 # Run as non-root
 RUN useradd -r -u 10001 s4logs
