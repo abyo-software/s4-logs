@@ -1,0 +1,13 @@
+# Bundled (nested) license files found inside shipped crates, reviewed for
+# terms before shipping. Format: <crate> <path relative to the crate root>  # note
+# Checked by scripts/third_party_notices.py; a file not listed here fails the
+# license check.
+aws-lc-sys aws-lc/LICENSE  # AWS-LC: Apache-2.0 / ISC (BoringSSL) / SSLeay + OpenSSL notices on OpenSSL-derived files / BSD-3-Clause (Jitter Entropy) / MIT parts; attribution only
+aws-lc-sys aws-lc/third_party/fiat/LICENSE  # fiat-crypto: MIT (selected by cargo-about from the crate's expression)
+regex-syntax src/unicode_tables/LICENSE-UNICODE  # Unicode data license (Unicode-DFS-2016 wording) for the generated tables; permissive, attribution only
+ring src/polyfill/once_cell/LICENSE-MIT  # once_cell polyfill: MIT OR Apache-2.0
+ring src/polyfill/once_cell/LICENSE-APACHE  # once_cell polyfill: MIT OR Apache-2.0
+ring third_party/fiat/LICENSE  # fiat-crypto: Apache-2.0 / MIT / BSD-1-Clause choice
+tracing-core src/spin/LICENSE  # vendored spin: MIT
+zstd-sys zstd/LICENSE  # Zstandard: BSD-3-Clause (elected)
+zstd-sys zstd/COPYING  # Zstandard: GPL-2.0 alternative, not elected (omitted from the disclosure)
