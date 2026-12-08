@@ -35,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allow_unauthenticated_non_loopback`, `s4logs_gateway::is_loopback_bind`.
 - `S4LOGS_AUTH_KEYRING` env fallback for `serve --auth-keyring`.
 
+### Changed
+
+- Dependencies: `cargo update`; the AWS SDK crates are built with
+  `default-features = false` (defaults minus the legacy `rustls` feature),
+  which removes rustls 0.21 / rustls-webpki 0.101.7 / h2 0.3 from the tree
+  and with them RUSTSEC-2026-0098/0099/0104/0258/0346/0349/0382 and the
+  matching `deny.toml` ignores. `RUSTSEC-2026-0543` (chrono unmaintained,
+  informational) is ignored with a tracking note.
+- MSRV 1.92 → 1.94.1 (required by the current AWS SDK crates).
+- `mutants.out*/` (cargo-mutants output) is no longer tracked.
+
 ### Upgrading
 
 - If you run `s4logs serve` on a non-loopback address (including the
