@@ -1,13 +1,16 @@
-# Bundled (nested) license files found inside shipped crates, reviewed for
-# terms before shipping. Format: <crate> <path relative to the crate root>  # note
-# Checked by scripts/third_party_notices.py; a file not listed here fails the
-# license check.
-aws-lc-sys aws-lc/LICENSE  # AWS-LC: Apache-2.0 / ISC (BoringSSL) / SSLeay + OpenSSL notices on OpenSSL-derived files / BSD-3-Clause (Jitter Entropy) / MIT parts; attribution only
-aws-lc-sys aws-lc/third_party/fiat/LICENSE  # fiat-crypto: MIT (selected by cargo-about from the crate's expression)
-regex-syntax src/unicode_tables/LICENSE-UNICODE  # Unicode data license (Unicode-DFS-2016 wording) for the generated tables; permissive, attribution only
-ring src/polyfill/once_cell/LICENSE-MIT  # once_cell polyfill: MIT OR Apache-2.0
-ring src/polyfill/once_cell/LICENSE-APACHE  # once_cell polyfill: MIT OR Apache-2.0
-ring third_party/fiat/LICENSE  # fiat-crypto: Apache-2.0 / MIT / BSD-1-Clause choice
-tracing-core src/spin/LICENSE  # vendored spin: MIT
-zstd-sys zstd/LICENSE  # Zstandard: BSD-3-Clause (elected)
-zstd-sys zstd/COPYING  # Zstandard: GPL-2.0 alternative, not elected (omitted from the disclosure)
+# License files that need an explicit review before they ship: every license
+# file nested inside a shipped crate (bundled code/data) and every GPL/LGPL
+# text anywhere. Checked by scripts/third_party_notices.py; a file that is
+# not listed (new crate, new path or changed content) fails the license check.
+#
+# Format: <crate> <path relative to the crate root> <sha256> include|omit  # note
+# `omit` only for an alternative license we do not elect.
+aws-lc-sys aws-lc/LICENSE 977c541bd25ffe36975dde25c028c0cd15ddf3d08243983b58e8a6a3d9447523 include  # AWS-LC: Apache-2.0 / ISC (BoringSSL) / SSLeay + OpenSSL notices on OpenSSL-derived files / BSD-3-Clause (Jitter Entropy) / MIT parts; attribution only
+aws-lc-sys aws-lc/third_party/fiat/LICENSE 43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061 include  # fiat-crypto: MIT
+regex-syntax src/unicode_tables/LICENSE-UNICODE 74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3 include  # Unicode data license (Unicode-DFS-2016 wording) for the generated tables; permissive, attribution only
+ring src/polyfill/once_cell/LICENSE-APACHE a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2 include  # once_cell polyfill: MIT OR Apache-2.0
+ring src/polyfill/once_cell/LICENSE-MIT 6ee2ed6c77710de911761acd5fc1ad1da00f476beb1a7ef27e78c2d1858deafc include  # once_cell polyfill: MIT OR Apache-2.0
+ring third_party/fiat/LICENSE 9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f include  # fiat-crypto: Apache-2.0 / MIT / BSD-1-Clause choice
+tracing-core src/spin/LICENSE 58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79 include  # vendored spin: MIT
+zstd-sys zstd/COPYING f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505 omit  # Zstandard GPL-2.0 alternative; we use zstd under BSD-3-Clause (zstd/LICENSE)
+zstd-sys zstd/LICENSE 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8 include  # Zstandard: BSD-3-Clause (elected)
