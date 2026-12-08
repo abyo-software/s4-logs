@@ -88,6 +88,8 @@ impl Default for MockCw {
 
 #[async_trait]
 impl CwSource for MockCw {
+    // `fetch_update` is deprecated (renamed `try_update`) in Rust 1.100; `try_update` is newer than the 1.94.1 MSRV.
+    #[allow(deprecated)]
     async fn filter_log_events(
         &self,
         log_group: &str,

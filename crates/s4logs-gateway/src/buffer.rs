@@ -582,6 +582,8 @@ mod tests {
         fn key_prefix(&self) -> &str {
             self.inner.key_prefix()
         }
+        // `fetch_update` is deprecated (renamed `try_update`) in Rust 1.100; `try_update` is newer than the 1.94.1 MSRV.
+        #[allow(deprecated)]
         async fn put_chunk(
             &self,
             loc: &ChunkLocation,

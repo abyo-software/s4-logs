@@ -228,7 +228,7 @@ fn render_table(s: &ReportSummary) -> Vec<String> {
 }
 
 fn group_lines(g: &GroupReport) -> Vec<String> {
-    let mut lines = vec![format!("{}", g.log_group)];
+    let mut lines = vec![g.log_group.to_string()];
     let coverage = match (g.coverage_from_ms, g.coverage_to_ms) {
         (Some(f), Some(t)) => format!(
             ", coverage {} .. {} ({} gap{})",
