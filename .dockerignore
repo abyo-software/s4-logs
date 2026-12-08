@@ -1,9 +1,12 @@
 # Keep the docker build context to what `cargo build` actually needs
-# (Cargo.toml/Cargo.lock/crates) plus LICENSE/NOTICE for the runtime stage.
+# (Cargo.toml/Cargo.lock/crates) plus LICENSE/NOTICE/THIRD_PARTY_LICENSES.html
+# for the runtime stage.
 target/
 .git/
 .github/
 docs/
+# ...except the third-party license disclosure the runtime stage ships.
+!docs/THIRD_PARTY_LICENSES.html
 scripts/
 *.md
 docker-compose.yml
