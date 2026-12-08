@@ -26,3 +26,6 @@ parking LICENSE-THIRD-PARTY 9a6d7a3c1b8edcc706c4b6c37f8dae9a77f02c7f9051df603f97
 ring LICENSE-BoringSSL 005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d include  # BoringSSL-derived code: Apache-2.0 / ISC / OpenSSL notices
 ring LICENSE-other-bits f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f include  # ISC for the non-BoringSSL parts
 rustix LICENSE-Apache-2.0_WITH_LLVM-exception 268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5 include  # Apache-2.0 WITH LLVM-exception alternative text
+aws-lc-sys LICENSE 728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e include  # AWS-LC combined license; mentions GPL-2.0 only because Jitter Entropy is BSD-3-Clause OR GPL-2.0 and Amazon elects BSD-3-Clause
+crc-catalog LICENSES/Apache-2.0.txt d3cdb764b98283ee7c3a3cea8d374e2a2957322374378d1f3263f4d512741fc3 include  # REUSE-style own license: MIT OR Apache-2.0
+crc-catalog LICENSES/MIT.txt 5ef8fcfb6cccec8fcae043c834099a60c8b7406408db576e026d2b7e67dc5cf5 include  # REUSE-style own license: MIT OR Apache-2.0
