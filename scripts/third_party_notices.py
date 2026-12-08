@@ -61,6 +61,18 @@ NO_HOLDER = {
     "BlueOak-1.0.0",
     "Unicode-3.0",
 }
+# Phrases that identify a license's text, used to check that a crate file
+# really supplies the license cargo-about rendered from a generic template.
+MARKERS = {
+    "MIT": "permission is hereby granted, free of charge",
+    "MIT-0": "permission is hereby granted, free of charge",
+    "ISC": "permission to use, copy, modify, and/or distribute this software for any purpose",
+    "BSD-2-Clause": "redistributions in binary form must reproduce",
+    "BSD-3-Clause": "neither the name",
+    "0BSD": "permission to use, copy, modify, and/or distribute this software for any purpose",
+    "Zlib": "altered source versions must be plainly marked",
+}
+PLACEHOLDER = re.compile(r"<(year|owner|copyright holders?|organization)>", re.I)
 NOT_ELECTED = re.compile(r"GNU (LESSER |LIBRARY )?GENERAL PUBLIC LICENSE")
 
 
@@ -113,8 +125,12 @@ def main():
             reviewed[(fields[0], fields[1], fields[2])] = fields[3]
     unreviewed = []
 
+    def supplies(text, lic_id):
+        marker = MARKERS.get(lic_id)
+        return bool(marker) and marker in norm(text).lower() and not PLACEHOLDER.search(text)
+
     entries = {}  # normalised text -> {"text": str, "uses": [(name, version, label)]}
-    resolved = set()
+    resolved = set()  # (name, version, license id) whose real text is included
 
     def add(key, label, path, rel=None):
         text = read(path)
@@ -160,7 +176,10 @@ def main():
                     add(key, rel, path)
                 elif LICENSE.match(name):
                     if add(key, rel, path, rel) and not nested:
-                        resolved.add(key)
+                        text = read(path)
+                        for lic_id in fallback.get(key, ()):
+                            if supplies(text, lic_id):
+                                resolved.add(key + (lic_id,))
         groot = git_checkout_root(pkg["manifest_path"], pkg.get("source"))
         if groot and groot != root:
             for name in sorted(os.listdir(groot)):
@@ -168,13 +187,16 @@ def main():
                 if os.path.isfile(path) and ATTRIBUTION.match(name):
                     add(key, "(repository root) " + name, path)
         vdir = os.path.join(vendored_dir, "%s-%s" % key)
-        if key in fallback and key not in resolved and os.path.isdir(vdir):
+        open_ids = [i for i in fallback.get(key, ()) if key + (i,) not in resolved]
+        if open_ids and os.path.isdir(vdir):
             source = read(os.path.join(vdir, "SOURCE")).strip()
             for name in sorted(os.listdir(vdir)):
+                vpath = os.path.join(vdir, name)
                 if LICENSE.match(name):
-                    if add(key, "%s (upstream copy from %s)" % (name, source),
-                           os.path.join(vdir, name)):
-                        resolved.add(key)
+                    if add(key, "%s (upstream copy from %s)" % (name, source), vpath):
+                        for lic_id in open_ids:
+                            if supplies(read(vpath), lic_id):
+                                resolved.add(key + (lic_id,))
 
     if unreviewed:
         sys.exit(
@@ -183,13 +205,14 @@ def main():
             % (vendored_dir, "\n  ".join(unreviewed))
         )
 
-    missing = sorted(k for k in fallback if k not in resolved)
+    missing = sorted(
+        k + (i,) for k, ids in fallback.items() for i in ids if k + (i,) not in resolved
+    )
     if missing:
         sys.exit(
-            "error: cargo-about used a generic license template for crates that "
-            "ship no usable license file: "
-            + ", ".join("%s %s (%s)" % (n, v, "/".join(sorted(fallback[(n, v)])))
-                        for n, v in missing)
+            "error: cargo-about used a generic license template, and no crate file "
+            "supplies the real text, for: "
+            + ", ".join("%s %s (%s)" % m for m in missing)
             + ". Vendor the upstream license under %s/<name>-<version>/ "
             "(LICENSE + SOURCE) after review." % vendored_dir
         )
