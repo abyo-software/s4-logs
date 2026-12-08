@@ -8,7 +8,7 @@ use s4logs_core::chunk::ChunkConfig;
 use s4logs_core::store::ObjectStore;
 use s4logs_gateway::{
     AuthMode, CwForward, Gateway, GatewayConfig, Keyring, NoopCwForward, ProbedStore,
-    RoutingConfig, SdkCwForward, TlsConfig,
+    RoutingConfig, SdkCwForward, TlsConfig, is_loopback_bind,
 };
 
 use crate::aws;
@@ -217,25 +217,35 @@ fn validate_dns_name(raw: &str, trimmed: &str) -> Result<(), UsageError> {
 /// Resolve `--auth-mode` / `--auth-access-key` / `--auth-secret` /
 /// `--auth-keyring` into the gateway [`AuthMode`].
 ///
+/// Credentials imply sigv4: when `--auth-mode` is omitted and any credential
+/// source (flag or `S4LOGS_AUTH_*` env var) is set, sigv4 is selected. An
+/// explicit `--auth-mode none` together with credentials is a usage error
+/// (fail closed — configured credentials must never be silently ignored).
+///
 /// In sigv4 mode exactly one credential source must be given: a TOML keyring
 /// file (multi-key, optional operator-issued session tokens) or the legacy
 /// single access-key/secret pair. clap already rejects mixing them
 /// (`conflicts_with`); the match here re-checks defensively because the env
 /// fallbacks (`S4LOGS_AUTH_*`) bypass clap conflict tracking.
 fn resolve_auth(args: &ServeArgs) -> Result<AuthMode, UsageError> {
-    Ok(match args.auth_mode {
-        AuthModeArg::None => {
-            if args.auth_access_key.is_some()
-                || args.auth_secret.is_some()
-                || args.auth_keyring.is_some()
-            {
-                tracing::warn!(
-                    "--auth-access-key/--auth-secret/--auth-keyring are ignored \
-                     without --auth-mode sigv4"
-                );
-            }
-            AuthMode::None
+    let credentials_given =
+        args.auth_access_key.is_some() || args.auth_secret.is_some() || args.auth_keyring.is_some();
+    let mode = match (args.auth_mode, credentials_given) {
+        (Some(AuthModeArg::None), true) => {
+            return Err(UsageError(
+                "--auth-mode none conflicts with the configured credentials \
+                 (--auth-keyring / --auth-access-key / --auth-secret or \
+                 S4LOGS_AUTH_KEYRING / S4LOGS_AUTH_ACCESS_KEY / S4LOGS_AUTH_SECRET); \
+                 remove the credentials or drop --auth-mode none"
+                    .into(),
+            ));
         }
+        (Some(mode), _) => mode,
+        (None, true) => AuthModeArg::Sigv4,
+        (None, false) => AuthModeArg::None,
+    };
+    Ok(match mode {
+        AuthModeArg::None => AuthMode::None,
         AuthModeArg::Sigv4 => {
             match (&args.auth_keyring, &args.auth_access_key, &args.auth_secret) {
                 (Some(path), None, None) => {
@@ -249,14 +259,53 @@ fn resolve_auth(args: &ServeArgs) -> Result<AuthMode, UsageError> {
                 }
                 _ => {
                     return Err(UsageError(
-                        "--auth-mode sigv4 requires --auth-keyring, or --auth-access-key \
-                         and --auth-secret (or S4LOGS_AUTH_ACCESS_KEY / S4LOGS_AUTH_SECRET)"
+                        "sigv4 authentication requires --auth-keyring, or both \
+                         --auth-access-key and --auth-secret (or S4LOGS_AUTH_KEYRING, \
+                         or S4LOGS_AUTH_ACCESS_KEY + S4LOGS_AUTH_SECRET), not a mix"
                             .into(),
                     ));
                 }
             }
         }
     })
+}
+
+/// Secure-by-default exposure check (runs before any AWS setup so a
+/// misconfiguration exits 2 immediately). Unauthenticated serving is allowed
+/// on loopback only, unless `--insecure-allow-unauthenticated` is given; that
+/// flag cannot be combined with credentials. The gateway library enforces
+/// the same rule again at bind time and logs the ERROR banner.
+fn check_exposure(args: &ServeArgs, auth: &AuthMode) -> Result<(), UsageError> {
+    let authenticated = !matches!(auth, AuthMode::None);
+    if args.insecure_allow_unauthenticated {
+        if authenticated {
+            return Err(UsageError(
+                "--insecure-allow-unauthenticated cannot be combined with SigV4 \
+                 credentials (drop one of them)"
+                    .into(),
+            ));
+        }
+        if is_loopback_bind(&args.listen) {
+            tracing::warn!(
+                listen = %args.listen,
+                "--insecure-allow-unauthenticated has no effect on a loopback listener"
+            );
+        }
+        return Ok(());
+    }
+    if !authenticated && !is_loopback_bind(&args.listen) {
+        return Err(UsageError(format!(
+            "refusing to serve without authentication on non-loopback address {}: \
+             anyone reaching the port could write forged events into the archive and \
+             forward to CloudWatch with this gateway's AWS credentials. Configure SigV4 \
+             (--auth-keyring FILE, or --auth-access-key/--auth-secret / \
+             S4LOGS_AUTH_ACCESS_KEY + S4LOGS_AUTH_SECRET), bind loopback \
+             (--listen 127.0.0.1:8080), or explicitly opt in with \
+             --insecure-allow-unauthenticated",
+            args.listen
+        )));
+    }
+    Ok(())
 }
 
 pub async fn run(global: &GlobalArgs, args: &ServeArgs) -> Result<()> {
@@ -278,6 +327,7 @@ pub async fn run(global: &GlobalArgs, args: &ServeArgs) -> Result<()> {
     };
 
     let auth = resolve_auth(args)?;
+    check_exposure(args, &auth)?;
 
     let clients = aws::load(global).await;
     let store = ObjectStore::new(clients.s3(), bucket, &global.prefix)
@@ -305,6 +355,7 @@ pub async fn run(global: &GlobalArgs, args: &ServeArgs) -> Result<()> {
             wal_dir: args.wal_dir.clone(),
             auth,
             max_buffered_bytes: args.max_buffered_bytes,
+            allow_unauthenticated_non_loopback: args.insecure_allow_unauthenticated,
         },
         // ProbedStore turns /ready into a real (cached) S3 listing probe.
         Arc::new(ProbedStore::new(store)),
@@ -410,9 +461,126 @@ mod tests {
     }
 
     #[test]
-    fn auth_none_ignores_credential_flags() {
+    fn default_listen_is_loopback() {
+        let args = serve_args(&[]);
+        assert_eq!(args.listen, "127.0.0.1:8080".parse().unwrap());
+    }
+
+    /// M1: credentials without `--auth-mode` used to be ignored with a
+    /// warning (gateway ran open). They now imply sigv4.
+    #[test]
+    fn credentials_without_auth_mode_imply_sigv4() {
         let args = serve_args(&["--auth-access-key", "AKID", "--auth-secret", "sec"]);
-        assert!(matches!(resolve_auth(&args).unwrap(), AuthMode::None));
+        assert!(matches!(
+            resolve_auth(&args).unwrap(),
+            AuthMode::SigV4 { .. }
+        ));
+    }
+
+    #[test]
+    fn partial_credentials_without_auth_mode_are_usage_error() {
+        let args = serve_args(&["--auth-access-key", "AKID"]);
+        let err = resolve_auth(&args).expect_err("half a key pair must fail closed");
+        assert!(err.0.contains("--auth-secret"), "message: {}", err.0);
+    }
+
+    #[test]
+    fn keyring_without_auth_mode_implies_sigv4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.toml");
+        std::fs::write(
+            &path,
+            "[[key]]\naccess_key_id = \"AK1\"\nsecret_access_key = \"s1\"\n",
+        )
+        .unwrap();
+        let args = serve_args(&["--auth-keyring", path.to_str().unwrap()]);
+        assert!(matches!(
+            resolve_auth(&args).unwrap(),
+            AuthMode::SigV4 { .. }
+        ));
+    }
+
+    #[test]
+    fn explicit_auth_mode_none_with_credentials_is_usage_error() {
+        let args = serve_args(&[
+            "--auth-mode",
+            "none",
+            "--auth-access-key",
+            "AKID",
+            "--auth-secret",
+            "sec",
+        ]);
+        let err = resolve_auth(&args).expect_err("contradictory auth config must fail closed");
+        assert!(err.0.contains("--auth-mode none"), "message: {}", err.0);
+    }
+
+    /// H1: no auth on a non-loopback bind refuses to start.
+    #[test]
+    fn unauthenticated_non_loopback_listen_is_usage_error() {
+        for listen in ["0.0.0.0:8080", "[::]:8080", "10.1.2.3:8080"] {
+            let args = serve_args(&["--listen", listen]);
+            let auth = resolve_auth(&args).unwrap();
+            let err = check_exposure(&args, &auth).expect_err("must refuse");
+            assert!(
+                err.0.contains("--insecure-allow-unauthenticated"),
+                "message: {}",
+                err.0
+            );
+        }
+    }
+
+    #[test]
+    fn unauthenticated_loopback_listen_is_allowed() {
+        for listen in ["127.0.0.1:8080", "[::1]:8080"] {
+            let args = serve_args(&["--listen", listen]);
+            let auth = resolve_auth(&args).unwrap();
+            check_exposure(&args, &auth).unwrap();
+        }
+    }
+
+    #[test]
+    fn insecure_opt_in_allows_unauthenticated_non_loopback() {
+        let args = serve_args(&[
+            "--listen",
+            "0.0.0.0:8080",
+            "--insecure-allow-unauthenticated",
+        ]);
+        let auth = resolve_auth(&args).unwrap();
+        check_exposure(&args, &auth).unwrap();
+    }
+
+    #[test]
+    fn sigv4_non_loopback_listen_is_allowed() {
+        let args = serve_args(&[
+            "--listen",
+            "0.0.0.0:8080",
+            "--auth-access-key",
+            "AKID",
+            "--auth-secret",
+            "sec",
+        ]);
+        let auth = resolve_auth(&args).unwrap();
+        check_exposure(&args, &auth).unwrap();
+    }
+
+    #[test]
+    fn insecure_opt_in_with_credentials_is_usage_error() {
+        let args = serve_args(&[
+            "--listen",
+            "0.0.0.0:8080",
+            "--insecure-allow-unauthenticated",
+            "--auth-access-key",
+            "AKID",
+            "--auth-secret",
+            "sec",
+        ]);
+        let auth = resolve_auth(&args).unwrap();
+        let err = check_exposure(&args, &auth).expect_err("contradictory flags");
+        assert!(
+            err.0.contains("--insecure-allow-unauthenticated"),
+            "message: {}",
+            err.0
+        );
     }
 
     #[test]
