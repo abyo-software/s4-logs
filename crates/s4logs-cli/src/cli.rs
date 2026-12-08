@@ -425,8 +425,11 @@ pub struct ReportArgs {
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// Listen address
-    #[arg(long, default_value = "0.0.0.0:8080")]
+    /// Listen address. Default is loopback-only. A non-loopback address
+    /// (e.g. 0.0.0.0:8080) requires SigV4 credentials (--auth-keyring or
+    /// --auth-access-key/--auth-secret) unless --insecure-allow-unauthenticated
+    /// is given.
+    #[arg(long, default_value = "127.0.0.1:8080")]
     pub listen: SocketAddr,
 
     /// TOML routing config (default: every group/stream → s3)
@@ -451,10 +454,12 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DIR")]
     pub wal_dir: Option<PathBuf>,
 
-    /// Require SigV4 on incoming requests, verified against
-    /// --auth-access-key / --auth-secret or --auth-keyring (DESIGN.md §11.2)
-    #[arg(long, value_enum, default_value_t = AuthModeArg::None)]
-    pub auth_mode: AuthModeArg,
+    /// Incoming-request authentication (DESIGN.md §11.2). When omitted,
+    /// sigv4 is selected if any credential (--auth-keyring,
+    /// --auth-access-key/--auth-secret or their S4LOGS_AUTH_* env vars) is
+    /// set, otherwise none. `none` together with credentials is an error.
+    #[arg(long, value_enum)]
+    pub auth_mode: Option<AuthModeArg>,
 
     /// Access key id clients must sign with (sigv4 mode)
     #[arg(long, env = "S4LOGS_AUTH_ACCESS_KEY", conflicts_with = "auth_keyring")]
@@ -477,8 +482,17 @@ pub struct ServeArgs {
     /// IAM/STS-issued temporary credentials offline; tokens here are static
     /// operator-distributed values. Keep the file mode 0600 (a group/other-
     /// readable keyring logs a warning).
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", env = "S4LOGS_AUTH_KEYRING")]
     pub auth_keyring: Option<PathBuf>,
+
+    /// INSECURE: serve without authentication on a non-loopback --listen
+    /// address. Anyone who can reach the port can write arbitrary events
+    /// into the archive, forward to CloudWatch with this gateway's AWS
+    /// credentials, and enumerate log groups/streams. Only for deployments
+    /// where a component in front authenticates every request. Logged at
+    /// ERROR on every start; cannot be combined with SigV4 credentials.
+    #[arg(long)]
+    pub insecure_allow_unauthenticated: bool,
 
     /// Total uncompressed buffer cap before backpressure (503) kicks in
     #[arg(long, default_value = "256MiB", value_parser = timearg::parse_size_bytes)]
