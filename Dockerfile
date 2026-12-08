@@ -7,7 +7,7 @@
 #     -e S4LOGS_BUCKET=my-bucket -e S4LOGS_ACCOUNT=123456789012 \
 #     -e AWS_REGION=us-east-1 \
 #     -e AWS_ACCESS_KEY_ID=... -e AWS_SECRET_ACCESS_KEY=... \
-#     -e S4LOGS_AUTH_ACCESS_KEY=<client key id> -e S4LOGS_AUTH_SECRET=<client secret> \
+#     -e S4LOGS_AUTH_ACCESS_KEY=client-key-id -e S4LOGS_AUTH_SECRET=client-secret \
 #     s4logs serve --listen 0.0.0.0:8080
 #   The gateway refuses to start on a non-loopback address (0.0.0.0 inside
 #   the container) without SigV4 client credentials: set

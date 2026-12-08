@@ -215,7 +215,7 @@ successful tick) and Prometheus `/metrics`
 ### Run the bypass gateway (Mode B)
 
 ```console
-export S4LOGS_AUTH_ACCESS_KEY=<client key id> S4LOGS_AUTH_SECRET=<client secret>
+export S4LOGS_AUTH_ACCESS_KEY=client-key-id S4LOGS_AUTH_SECRET=client-secret
 s4logs serve --listen 0.0.0.0:8080 \
   --bucket my-archive-bucket --prefix s4logs --account 123456789012 \
   --routing-config routing.toml --flush-bytes 8MiB --flush-interval 60s \
