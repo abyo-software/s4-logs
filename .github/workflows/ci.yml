@@ -52,8 +52,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # cargo-deny is the gate: advisories (with the documented rustls-webpki
-      # 0.101.7 ignores in deny.toml), licenses, banned crates, and sources.
+      # cargo-deny is the gate: advisories, licenses, banned crates, and
+      # sources (see deny.toml).
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses bans sources

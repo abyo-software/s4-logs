@@ -16,7 +16,7 @@ members = [
 [workspace.package]
 version = "1.2.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.94.1"
 license = "Apache-2.0"
 authors = ["abyo software 合同会社"]
 repository = "https://github.com/abyo-software/s4-logs"
@@ -37,14 +37,15 @@ s4-observability = { path = "crates/s4-observability" }
 s4-tls = { path = "crates/s4-tls" }
 s4-emf = { path = "crates/s4-emf" }
 
-# NOTE: the AWS SDK crates pull a legacy rustls 0.21 / rustls-webpki 0.101.7
-# connector that is compiled but never the active HTTPS client (we use the
-# modern rustls-aws-lc / rustls 0.23 default). Dropping it breaks aws-runtime's
-# build, so the resulting advisories are documented + ignored in `deny.toml`.
 aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-s3 = "1"
-aws-sdk-cloudwatch = "1"
-aws-sdk-cloudwatchlogs = "1"
+# default-features = false drops each SDK crate's legacy `rustls` feature
+# (aws-smithy-http-client `legacy-rustls-ring`: rustls 0.21 / rustls-webpki
+# 0.101 / h2 0.3, RUSTSEC-2026-0098/0099/0104/0258/0346/0349/0382). The
+# remaining features mirror the crates' defaults; TLS is served by
+# `default-https-client` (rustls 0.23 + aws-lc).
+aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
+aws-sdk-cloudwatch = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-cloudwatchlogs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }

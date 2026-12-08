@@ -3,7 +3,7 @@
 [![CI](https://github.com/abyo-software/s4-logs/actions/workflows/ci.yml/badge.svg)](https://github.com/abyo-software/s4-logs/actions/workflows/ci.yml)
 [![E2E](https://github.com/abyo-software/s4-logs/actions/workflows/e2e.yml/badge.svg)](https://github.com/abyo-software/s4-logs/actions/workflows/e2e.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.94.1%2B-orange.svg)](https://www.rust-lang.org)
 
 > **Cut the CloudWatch Logs bill by moving logs to zstd-compressed S3 —
 > without changing your applications.**

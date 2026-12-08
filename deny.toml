@@ -3,29 +3,17 @@
 
 [advisories]
 yanked = "deny"
-# The rustls-webpki 0.101.7 advisories below come from the AWS SDK crates'
-# default `rustls` feature, which pulls aws-smithy-http-client's
-# `legacy-rustls-ring` connector (rustls 0.21 → rustls-webpki 0.101.7).
+# No ignores: the legacy AWS SDK `rustls` feature (rustls 0.21 /
+# rustls-webpki 0.101.7, formerly ignored here) is disabled via
+# `default-features = false` on the SDK crates in the workspace Cargo.toml.
 #
-# Why ignored rather than fixed:
-#   - The ACTIVE HTTPS client S4 Logs uses is the modern `default-https-client`
-#     (rustls-aws-lc → rustls 0.23 → rustls-webpki 0.103.13, which is patched).
-#     The legacy connector is compiled into the tree but is never constructed
-#     by our code — we only ever build the SDK's default clients.
-#   - All three advisories are in the certificate-chain / CRL validation path
-#     of webpki 0.101.7. Since no connector that uses 0.101.7 is instantiated,
-#     none of these paths execute at runtime.
-#   - Removing the legacy feature via `default-features = false` breaks
-#     aws-runtime's build (event-stream SigV4 signer type inference — an
-#     upstream feature-coupling bug), so we cannot cleanly drop it yet.
-#
-# Tracking: revisit when a newer aws-smithy-http-client stops pulling
-# `legacy-rustls-ring`, or when default-features surgery no longer breaks the
-# build, and remove these ignores. See SECURITY.md.
+# RUSTSEC-2026-0543 (chrono unmaintained, informational — no vulnerability,
+# no patched version): chrono is used directly by s4logs-core (partition
+# layout) and s4logs-cli (time arguments), and transitively by rustls-acme
+# (s4-tls), which offers no chrono-free build. Tracked: migrate the direct
+# uses to `jiff`/`time` and drop this ignore once rustls-acme does too.
 ignore = [
-    "RUSTSEC-2026-0098", # rustls-webpki: name constraints wildcard accepted (legacy 0.101.7, inactive path)
-    "RUSTSEC-2026-0099", # rustls-webpki: URI name constraints accepted (legacy 0.101.7, inactive path)
-    "RUSTSEC-2026-0104", # rustls-webpki: reachable panic in CRL parsing (legacy 0.101.7, inactive path)
+    "RUSTSEC-2026-0543", # chrono unmaintained (informational; direct + via rustls-acme)
 ]
 
 [licenses]
