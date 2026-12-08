@@ -30,8 +30,14 @@ set -euo pipefail
 
 creds_file="${S4LOGS_AUTH_FILE:-${HOME}/.s4logs-gateway-client.env}"
 if [[ ( -z "${S4LOGS_AUTH_ACCESS_KEY:-}" || -z "${S4LOGS_AUTH_SECRET:-}" ) && -f "$creds_file" ]]; then
-  mode="$(stat -c '%a' "$creds_file")"
-  if [[ "$(stat -c '%u' "$creds_file")" != "$(id -u)" || $(( 8#$mode & 8#077 )) -ne 0 ]]; then
+  # GNU stat (-c) on Linux, BSD stat (-f) on macOS.
+  if mode="$(stat -c '%a' "$creds_file" 2>/dev/null)"; then
+    owner="$(stat -c '%u' "$creds_file")"
+  else
+    mode="$(stat -f '%Lp' "$creds_file")"
+    owner="$(stat -f '%u' "$creds_file")"
+  fi
+  if [[ "$owner" != "$(id -u)" || $(( 8#$mode & 8#077 )) -ne 0 ]]; then
     echo "refusing to use $creds_file: must be owned by you with mode 0600 (is $mode)" >&2
     exit 1
   fi
