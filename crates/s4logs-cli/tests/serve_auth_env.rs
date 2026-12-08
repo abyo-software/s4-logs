@@ -50,6 +50,8 @@ fn empty_env_credentials_exit_2() {
         &["--listen", "0.0.0.0:0"],
     );
     assert_eq!(code, Some(2), "stderr: {err}");
+    // Must fail on the empty credential itself, not on the exposure guard.
+    assert!(err.contains("must not be empty"), "stderr: {err}");
 }
 
 #[test]
