@@ -255,6 +255,13 @@ fn resolve_auth(args: &ServeArgs) -> Result<AuthMode, UsageError> {
                     AuthMode::SigV4 { keyring }
                 }
                 (None, Some(access_key), Some(secret_key)) => {
+                    if access_key.trim().is_empty() || secret_key.trim().is_empty() {
+                        return Err(UsageError(
+                            "--auth-access-key / --auth-secret (S4LOGS_AUTH_ACCESS_KEY / \
+                             S4LOGS_AUTH_SECRET) must not be empty"
+                                .into(),
+                        ));
+                    }
                     AuthMode::sigv4_single(access_key.clone(), secret_key.clone())
                 }
                 _ => {
@@ -482,6 +489,22 @@ mod tests {
         let args = serve_args(&["--auth-access-key", "AKID"]);
         let err = resolve_auth(&args).expect_err("half a key pair must fail closed");
         assert!(err.0.contains("--auth-secret"), "message: {}", err.0);
+    }
+
+    /// Empty values (e.g. `S4LOGS_AUTH_SECRET=` in an env file) are
+    /// configured-but-unusable credentials: fail closed instead of running
+    /// with an empty secret.
+    #[test]
+    fn empty_credential_values_are_usage_error() {
+        for argv in [
+            &["--auth-access-key", "", "--auth-secret", ""][..],
+            &["--auth-access-key", "AKID", "--auth-secret", ""][..],
+            &["--auth-access-key", " ", "--auth-secret", "sec"][..],
+        ] {
+            let args = serve_args(argv);
+            let err = resolve_auth(&args).expect_err("empty credential must fail closed");
+            assert!(err.0.contains("empty"), "message: {}", err.0);
+        }
     }
 
     #[test]
