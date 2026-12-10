@@ -79,7 +79,7 @@ static operator-issued credentials: a single key pair
 `S4LOGS_AUTH_KEYRING`) holding several key pairs, each optionally with an
 operator-issued session token compared as a static value (since 1.2.0).
 
-Secure by default (unreleased; first release after 1.2.0):
+Secure by default (since 1.3.0):
 
 - The default listen address is `127.0.0.1:8080`. Unauthenticated serving
   is allowed **only on loopback**; a non-loopback `--listen` without
