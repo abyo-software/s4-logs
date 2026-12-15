@@ -88,10 +88,10 @@ fn refusal_backoff_ms(interval_ms: i64, attempts: u32) -> i64 {
     interval.saturating_mul(1i64 << attempts.min(30)).min(cap)
 }
 
-/// Which operation was refused: a drain refusal is cleared only by a later
-/// successful drain of the group, a sweep refusal only by a successful
-/// sweep (a forward drain of new windows proves nothing about the older
-/// range the sweep covers).
+/// Which operation was refused: a drain refusal is cleared by a later
+/// successful drain of the same (not advanced) range; a sweep refusal stays
+/// until follow restarts or the group is no longer selected (a later sweep
+/// covers a later range and proves nothing about the conflict).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RefusalSource {
     Drain,
@@ -680,9 +680,10 @@ impl FollowJob {
                     }
                 }
                 let sweep = self.run_sweep(&sweep_groups, from, to, backed_off).await;
-                for name in &sweep.succeeded {
-                    self.refused.remove(&(name.clone(), RefusalSource::Sweep));
-                }
+                // A later successful sweep does not clear a sweep refusal: its
+                // range moves forward, so the conflict may simply have aged out
+                // of --reconcile-depth without being repaired. It stays until
+                // the group is no longer selected or follow restarts.
                 for (name, reason) in &sweep.refused {
                     let (attempts, backoff) =
                         self.note_refusal(name, RefusalSource::Sweep, reason.clone(), now);

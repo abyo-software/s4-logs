@@ -141,6 +141,9 @@ pub struct ManifestInventory {
     /// aligned, cut at day boundaries, exactly as drain builds it); `None`
     /// without `--keep-window`. A window shared by both grids is `true`.
     pub on_kept_grid: Option<bool>,
+    /// Whether this manifest lies inside an overlap cluster (the damaged
+    /// range). Repairs act only on these.
+    pub in_overlap: bool,
     pub objects: Vec<InventoryObject>,
 }
 
@@ -398,9 +401,10 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         .map(|(w, m)| ManifestInventory {
             window_start_ms: w.start_ms,
             window_end_ms: w.end_ms,
-            on_kept_grid: inp.keep_window_ms.map(|k| {
-                s4logs_drain::windows(w.start_ms, w.end_ms, k).is_ok_and(|ws| ws == vec![*w])
-            }),
+            on_kept_grid: inp.keep_window_ms.map(|k| on_grid(w, k)),
+            in_overlap: clusters
+                .iter()
+                .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms),
             objects: m
                 .objects
                 .iter()
@@ -430,9 +434,30 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
             inp.unreadable_manifests.len()
         ));
     }
-    if inp.keep_window_ms.is_none() {
-        repair_blockers
-            .push("no --keep-window given: manifests are not classified by grid".to_owned());
+    match inp.keep_window_ms {
+        None => repair_blockers
+            .push("no --keep-window given: manifests are not classified by grid".to_owned()),
+        Some(k) => {
+            // The kept grid must fully cover every damaged range, or there is
+            // no complete copy to keep.
+            for c in &clusters {
+                let kept: Vec<Window> = windows
+                    .iter()
+                    .filter(|w| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms && on_grid(w, k))
+                    .copied()
+                    .collect();
+                let covered =
+                    s4logs_drain::coverage_union(kept.iter().map(|w| (w.start_ms, w.end_ms)));
+                let full =
+                    covered.len() == 1 && covered[0].0 <= c.start_ms && covered[0].1 >= c.end_ms;
+                if !full {
+                    repair_blockers.push(format!(
+                        "the --keep-window grid does not cover the whole damaged range {}-{}",
+                        c.start_ms, c.end_ms
+                    ));
+                }
+            }
+        }
     }
     for inv in &manifest_inventory {
         for o in &inv.objects {
@@ -456,6 +481,12 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         manifest_inventory,
         repair_blockers,
     }
+}
+
+/// Whether `w` is a window of the `keep_ms` grid exactly as drain builds it
+/// (UTC aligned, cut at day boundaries).
+fn on_grid(w: &Window, keep_ms: i64) -> bool {
+    s4logs_drain::windows(w.start_ms, w.end_ms, keep_ms).is_ok_and(|ws| ws == vec![*w])
 }
 
 /// Internal contradictions of a decoded manifest (pure; unit-tested). Any
@@ -1472,6 +1503,27 @@ mod tests {
             .collect();
         assert_eq!(grid, vec![Some(true), Some(false)], "24h kept, 1h off-grid");
         assert!(g.repair_blockers.is_empty(), "{:?}", g.repair_blockers);
+        assert!(g.manifest_inventory.iter().all(|m| m.in_overlap));
+
+        // Codex R7 High: a kept grid that does not cover the damaged range
+        // (here 30m: no manifest of that grid exists) blocks the repair.
+        let g30 = analyze_group(GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests: &ms,
+            unreadable_manifests: Vec::new(),
+            objects: &objects,
+            versions: Some(&versions),
+            keep_window_ms: Some(30 * 60_000),
+            versioning_enabled: true,
+        });
+        assert!(
+            g30.repair_blockers
+                .iter()
+                .any(|b| b.contains("does not cover the whole damaged range")),
+            "{:?}",
+            g30.repair_blockers
+        );
         assert_eq!(g.manifest_inventory[0].objects[0].body_len, 1);
 
         // Without versions, or with versioning off, the repair is blocked.

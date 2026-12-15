@@ -47,8 +47,8 @@ group before any retention change.
 ## 2. Repair on a versioned bucket
 
 With versioning **Enabled**, every step below is reversible: a PUT adds a
-new version and a DELETE adds a delete marker, so nothing is lost. Do not
-use a lifecycle rule or `--version-id` deletes while you repair.
+new version, so nothing is lost. Do not use a lifecycle rule or
+`--version-id` deletes while you repair.
 
 **Preconditions. Stop if any one fails.**
 
@@ -59,23 +59,20 @@ use a lifecycle rule or `--version-id` deletes while you repair.
 - `s4logs audit-archive --log-group G --keep-window <the --window you keep>
   --output json > audit.json` reports `"repair_blockers": []` for the group.
   A blocker means the repair cannot be done safely: an unreadable
-  manifest, a claim whose recorded bytes are in no object version, or no
-  `--keep-window`. In that case, copy the whole group prefix (every
+  manifest, a claim whose recorded bytes are in no object version, a kept
+  grid that does not cover the whole damaged range, or no `--keep-window`. In that case, copy the whole group prefix (every
   version) aside and stop.
 
-`manifest_inventory` in `audit.json` lists every manifest. Each entry has
-`on_kept_grid`, which is true for windows of the kept grid as drain builds
-them (UTC-aligned, cut at day boundaries), including windows both grids
-share. It also lists every object the manifest claims, with `body_len`,
+`manifest_inventory` in `audit.json` lists every manifest with
+`in_overlap` (inside a damaged range), `on_kept_grid` (a window of the kept
+grid as drain builds it: UTC-aligned, cut at day boundaries, including
+windows both grids share) and every object it claims, with `body_len`,
 `crc32c`, `storage_class` and the `version_id` that holds the recorded
 bytes.
 
-1. **Snapshot the events.** Save `s4logs restore --log-group G --from … --to
-   … --to-file before.jsonl` over the affected range. It reads every data
-   object, so it holds the events of both grids.
-2. **Restore the kept grid.** For every object of an `on_kept_grid: true`
-   manifest whose claim is `overwritten` or `missing`, with
-   `recoverable_version_id` `V`:
+1. **Restore the kept grid.** For every object of a manifest with
+   `in_overlap: true` and `on_kept_grid: true` whose claim is `overwritten`
+   or `missing`, with `recoverable_version_id` `V`:
    ```bash
    aws s3api get-object --bucket B --key "K" --version-id "V" restored.obj
    aws s3api put-object --bucket B --key "K" --body restored.obj \
@@ -85,26 +82,28 @@ bytes.
    (archive keys contain `%`). With SSE-C, add the `--sse-customer-*`
    parameters to both commands. Check that the restored object's length
    equals `body_len`.
-3. Delete the two sidecars of every restored key,
+2. Delete the two sidecars of every restored key,
    `index/…/<name>.jsonl.zst.s4index` and `….s4lts`. They describe the
    newer bytes. `grep` and `restore` fall back to reading the whole object,
    with a warning.
-4. Delete every `on_kept_grid: false` manifest, together with the objects
-   (and sidecars) that only such manifests claim.
-5. **Compare.** Save `restore … --to-file after.jsonl` over the same range.
-   Every event in `before.jsonl` must also be in `after.jsonl` (same
-   timestamp, stream and message). An event that is missing comes from the
-   other grid, for example a late arrival. Undo step 4 for its object by
-   deleting the delete marker (`aws s3api delete-object --version-id
-   <marker id>`), and bring the event in with `drain --reconcile` on the
-   kept window while CloudWatch still has it.
-6. Run `s4logs audit-archive` again. It must report clean (exit 0).
-   - The new object's ETag matches the recorded one only when the ETag is
-     the MD5 of the body (no encryption, or SSE-S3). With SSE-KMS or SSE-C
-     the ETag changes, and the key stays `OVERWRITTEN`. In that case, check
-     that the restored body's length and CRC32C equal the manifest's
-     `body_len` and `crc32c`. Then put the manifest back with that object's
-     new `etag`, edited in the JSON. This manual step has not been verified.
+3. Run `audit-archive --keep-window <kept>` again. Every kept-grid claim
+   must now be `current`.
+   - The ETag matches the recorded one only when the ETag is the MD5 of the
+     body (no encryption, or SSE-S3). With SSE-KMS or SSE-C the ETag
+     changes, and the claim stays `OVERWRITTEN`. In that case, check that
+     the restored body's length and CRC32C equal `body_len` and `crc32c`.
+
+Both steps are reversible: the overwritten state is still in an older
+version.
+
+**Not covered by this guide: removing the other grid.** Its manifests and
+objects in the damaged range can hold events the kept grid lacks (late
+arrivals), possibly only in older versions. `restore` and `grep` read only
+current versions, so they cannot prove that nothing would be lost. Leave
+the other grid in place. `grep` and `restore` then return events from the
+overlap twice, and 1.4.0 keeps refusing drains and retention changes that
+touch the range. This is the safe state. `audit-archive` keeps reporting
+the overlap (exit 4) until the other grid is removed.
 
 ## 3. Without versioning
 

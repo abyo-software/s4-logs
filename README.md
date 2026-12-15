@@ -653,7 +653,7 @@ the groups you actually drain):
 | 1 | runtime error; for multi-group `drain`, at least one group failed |
 | 2 | usage error |
 | 3 | `drain` / `drain --reconcile` refused before writing: a window overlaps already-drained windows of another `--window` (data objects are named by window start only: where windows share a start the drain would overwrite archived data; other overlaps would archive the same time twice). The output lists the conflicting manifest windows; re-run with that `--window`, or use a new `--prefix`. `drain --follow` does not exit on a refusal: it backs the group off and keeps reporting it (see Observability) |
-| 4 | `audit-archive` found overlapping manifest windows or overwritten/missing data objects |
+| 4 | `audit-archive` found something: overlapping manifest windows; overwritten or missing data objects; claims it cannot verify (no recorded ETag); unreadable, inconsistent or mismatched manifests; or keys under the manifest prefix that are not canonical manifest keys |
 
 `s4logs audit-archive [--log-group G] [--output json]` is a
 read-only check (S3 `ListObjectsV2`, `GetObject` on every manifest,
