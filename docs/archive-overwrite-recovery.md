@@ -82,16 +82,21 @@ bytes.
    the manifest that overwrote it may be gone), with the claim's
    `recoverable_version_id` `V`:
    ```bash
+   aws s3api head-object --bucket B --key "K" --version-id "V"   # first
+   # A version in GLACIER / DEEP_ARCHIVE or an Intelligent-Tiering archive
+   # tier must be restored first and the restore must have completed:
+   #   aws s3api restore-object --bucket B --key "K" --version-id "V" \
+   #     --restore-request Days=7
    aws s3api get-object --bucket B --key "K" --version-id "V" restored.obj
-   aws s3api head-object --bucket B --key "K" --version-id "V"   # settings
    aws s3api put-object --bucket B --key "K" --body restored.obj \
-     --storage-class <StorageClass> \
+     --storage-class STANDARD|STANDARD_IA|GLACIER_IR \
      [--server-side-encryption aws:kms --ssekms-key-id <SSEKMSKeyId> \
       --bucket-key-enabled]   # as head-object reported for V
    ```
-   Pass the storage class and encryption settings that `head-object`
-   reports for version `V`. Otherwise the restored object gets the bucket
-   defaults.
+   Put the object into a class that `grep` / `restore` can read at once
+   (`STANDARD`, `STANDARD_IA` or `GLACIER_IR`), with the encryption
+   settings that `head-object` reports for version `V`. Otherwise the
+   restored object gets the bucket defaults.
    This avoids `copy-object`, whose `--copy-source` must be URL-encoded
    (archive keys contain `%`). With SSE-C, add the `--sse-customer-*`
    parameters to both commands. Check that the restored object's length

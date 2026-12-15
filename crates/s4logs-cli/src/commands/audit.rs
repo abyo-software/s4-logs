@@ -582,6 +582,9 @@ pub fn manifest_problems(m: &Manifest, data_prefix: &str) -> Vec<String> {
                 o.data_key, o.min_ts, o.max_ts
             ));
         }
+        if o.body_len == 0 || o.raw_bytes == Some(0) {
+            out.push(format!("object {} records an empty body", o.data_key));
+        }
         if o.record_count == 0 {
             out.push(format!("object {} has no records", o.data_key));
         }
@@ -814,15 +817,17 @@ async fn list_keys(
             .await
             .with_context(|| format!("ListObjectsV2 s3://{bucket}/{prefix}"))?;
         for o in resp.contents() {
-            if let Some(k) = o.key() {
-                out.insert(
-                    k.to_owned(),
-                    ObjectInfo {
-                        etag: norm_etag(o.e_tag().unwrap_or_default()),
-                        size: o.size().unwrap_or(0),
-                    },
-                );
-            }
+            // Fail closed on incomplete entries.
+            let (Some(k), Some(size)) = (o.key(), o.size().filter(|s| *s >= 0)) else {
+                anyhow::bail!("ListObjectsV2 s3://{bucket}/{prefix}: entry without key or size");
+            };
+            out.insert(
+                k.to_owned(),
+                ObjectInfo {
+                    etag: norm_etag(o.e_tag().unwrap_or_default()),
+                    size,
+                },
+            );
         }
         let next = next_page_marker(
             resp.next_continuation_token().map(str::to_owned),
@@ -975,6 +980,13 @@ pub fn check_versions_match_current(
             anyhow::bail!("current object {k} has no matching latest version");
         }
     }
+    // And the other way: a latest, non-delete version must be listed as a
+    // current object (an incomplete object listing could hide a manifest).
+    for (k, vs) in versions {
+        if vs.iter().any(|v| v.is_latest && !v.delete_marker) && !objects.contains_key(k) {
+            anyhow::bail!("latest version of {k} is not in the current object listing");
+        }
+    }
     Ok(())
 }
 
@@ -1017,7 +1029,16 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
     // (account, group) → manifest refs.
     let mut groups: BTreeMap<(String, String), Vec<ManifestRef>> = BTreeMap::new();
     let mut unparsed = Vec::new();
-    for key in list_keys(&s3, &bucket, &manifest_root).await?.into_keys() {
+    let manifest_objects = list_keys(&s3, &bucket, &manifest_root).await?;
+    let manifest_versions = if list_versions_too {
+        let vs = list_versions(&s3, &bucket, &manifest_root).await?;
+        check_versions_match_current(&manifest_objects, &vs)
+            .with_context(|| format!("ListObjectVersions s3://{bucket}/{manifest_root}"))?;
+        Some(vs)
+    } else {
+        None
+    };
+    for key in manifest_objects.into_keys() {
         let parsed = parse_manifest_key_window(&key).and_then(|window| {
             let log_group = parse_manifest_key_log_group(&key)?;
             let account = key
@@ -1045,10 +1066,8 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             .push(ManifestRef { key, window });
     }
 
-    let deleted_manifest_keys: Vec<String> = if list_versions_too {
-        list_versions(&s3, &bucket, &manifest_root)
-            .await?
-            .into_iter()
+    let deleted_manifest_keys: Vec<String> = if let Some(vs) = manifest_versions {
+        vs.into_iter()
             .filter(|(_, vs)| vs.iter().any(|v| v.is_latest && v.delete_marker))
             .map(|(k, _)| k)
             // In scope only: a deleted key of an unselected group is not this
@@ -1559,6 +1578,14 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("duplicate"))
         );
+        let mut empty = manifest(win, &[(key(D, 0), "a")]);
+        empty.objects[0].body_len = 0;
+        assert!(
+            manifest_problems(&empty, PFX_GROUP)
+                .iter()
+                .any(|p| p.contains("empty body")),
+            "Codex R15 Medium"
+        );
         dup.objects.pop();
         dup.record_count = 5;
         assert!(
@@ -1836,6 +1863,8 @@ mod tests {
             }],
         )]);
         assert!(check_versions_match_current(&cur, &wrong_size).is_err());
+        // Codex R15 High: a latest version missing from the object listing.
+        assert!(check_versions_match_current(&BTreeMap::new(), &good).is_err());
 
         let day = w(D, D + DAY);
         let ms = vec![(day, Some(manifest(day, &[(key(D, 0), "day")])))];
