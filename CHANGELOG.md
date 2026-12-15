@@ -78,10 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `/ready` stays 503 and `s4logs_follow_groups_refused` counts it.
     Library: `DrainError::OverlappingWindow(OverlapRefusal)`,
     `ReconcileError::overlap_refusal`.
-  - a group whose archive still holds overlapping manifests of different
-    window sizes is refused on **every** grid, including the original one:
-    after upgrading, its regular `drain --apply-retention` job exits 3 and
-    no longer calls `PutRetentionPolicy` until the archive is repaired. A
+  - a drain whose windows overlap manifests of another window size is
+    refused on any grid, including the original one, and the retention gate
+    refuses when its required windows touch such manifests: after
+    upgrading, a `drain --apply-retention` job covering a damaged range
+    exits 3 and no longer calls `PutRetentionPolicy` until the archive is
+    repaired. A
     damaged group whose overwriting run left no manifest is not detected
     this way: run `s4logs audit-archive` before any retention change.
   - new read-only `s4logs audit-archive` (exit 4 on findings) lists
@@ -89,7 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     could have written with each manifest's recorded ETag against the
     current one (`OVERWRITTEN` / `MISSING`), the bucket's versioning
     status and each key's versions, and the version that still holds the
-    overwritten bytes. Recovery: `docs/archive-overwrite-recovery.md`.
+    overwritten bytes. `--keep-window` classifies manifests by grid and
+    `--output json` lists every claim and the repair blockers. Recovery: `docs/archive-overwrite-recovery.md`.
     Without bucket versioning, overwritten data cannot be recovered from S3.
 
   Workaround for releases before the fix:

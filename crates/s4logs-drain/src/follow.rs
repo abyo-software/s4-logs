@@ -102,6 +102,9 @@ enum RefusalSource {
 #[derive(Debug, Clone)]
 struct Refused {
     attempts: u32,
+    /// Wall time of the refusal; a clock that moved back before it retries
+    /// at once instead of waiting past the cap.
+    refused_at_ms: i64,
     next_retry_ms: i64,
     reason: OverlapRefusal,
 }
@@ -521,6 +524,7 @@ impl FollowJob {
             let (name, info) = entry;
             if let Some(r) = self.refused.get(&(name.clone(), RefusalSource::Drain))
                 && now < r.next_retry_ms
+                && now >= r.refused_at_ms
             {
                 tracing::warn!(
                     log_group = %name,
@@ -661,7 +665,7 @@ impl FollowJob {
                 let mut backed_off = 0u64;
                 for (n, info) in &groups {
                     match self.refused.get(&(n.clone(), RefusalSource::Sweep)) {
-                        Some(r) if now < r.next_retry_ms => {
+                        Some(r) if now < r.next_retry_ms && now >= r.refused_at_ms => {
                             backed_off += 1;
                             tracing::warn!(
                                 log_group = %n,
@@ -813,6 +817,7 @@ impl FollowJob {
             key,
             Refused {
                 attempts,
+                refused_at_ms: now,
                 next_retry_ms: now.saturating_add(backoff),
                 reason,
             },
@@ -1610,6 +1615,30 @@ mod tests {
         let mut summary = FollowSummary::default();
         summary.absorb(&rep);
         assert_eq!((summary.sweeps_ok, summary.sweeps_failed), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn clock_moving_back_does_not_extend_the_back_off() {
+        // Codex R6 Medium: a backward wall-clock step retries at once.
+        let t0 = DAY0 + 2 * HOUR_MS;
+        let fx = Fx::new(t0, MockCw::default(), vec![group("/g/a", DAY0)]);
+        fx.manifests
+            .put(
+                &manifest_key("s4logs", ACCT, "/g/a", DAY0, DAY0 + crate::window::DAY_MS),
+                valid_manifest("/g/a", DAY0, DAY0 + crate::window::DAY_MS),
+            )
+            .await
+            .unwrap();
+        let mut job = fx.job(follow_opts(exact("/g/a")));
+        job.tick().await;
+        let key = ("/g/a".to_owned(), RefusalSource::Drain);
+        assert_eq!(job.refused[&key].attempts, 1);
+        fx.set_clock(t0 - HOUR_MS);
+        job.tick().await;
+        assert_eq!(
+            job.refused[&key].attempts, 2,
+            "retried despite the earlier deadline"
+        );
     }
 
     #[test]

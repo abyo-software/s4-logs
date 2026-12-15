@@ -128,12 +128,19 @@ pub struct GroupAudit {
     /// claim status, version id): the complete inventory to quarantine
     /// from before a repair.
     pub manifest_inventory: Vec<ManifestInventory>,
+    /// Why the repair in docs/archive-overwrite-recovery.md must not start
+    /// (empty = the preconditions hold).
+    pub repair_blockers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ManifestInventory {
     pub window_start_ms: i64,
     pub window_end_ms: i64,
+    /// Whether this window is a window of the `--keep-window` grid (UTC
+    /// aligned, cut at day boundaries, exactly as drain builds it); `None`
+    /// without `--keep-window`. A window shared by both grids is `true`.
+    pub on_kept_grid: Option<bool>,
     pub objects: Vec<InventoryObject>,
 }
 
@@ -141,6 +148,11 @@ pub struct ManifestInventory {
 pub struct InventoryObject {
     pub key: String,
     pub current_etag: Option<String>,
+    /// As recorded by the manifest (verify copies by these when the ETag is
+    /// not an MD5, e.g. SSE-KMS / SSE-C).
+    pub body_len: u64,
+    pub crc32c: u32,
+    pub storage_class: Option<String>,
     pub claim: Claim,
 }
 
@@ -252,6 +264,10 @@ pub struct GroupInputs<'a> {
     pub objects: &'a BTreeMap<String, ObjectInfo>,
     /// Versions by full key; `None` = versions not listed.
     pub versions: Option<&'a BTreeMap<String, Vec<VersionInfo>>>,
+    /// `--keep-window`, for `on_kept_grid`.
+    pub keep_window_ms: Option<i64>,
+    /// Bucket versioning is `Enabled`.
+    pub versioning_enabled: bool,
 }
 
 fn claim(
@@ -382,6 +398,9 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         .map(|(w, m)| ManifestInventory {
             window_start_ms: w.start_ms,
             window_end_ms: w.end_ms,
+            on_kept_grid: inp.keep_window_ms.map(|k| {
+                s4logs_drain::windows(w.start_ms, w.end_ms, k).is_ok_and(|ws| ws == vec![*w])
+            }),
             objects: m
                 .objects
                 .iter()
@@ -391,12 +410,40 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
                     InventoryObject {
                         key: o.data_key.clone(),
                         current_etag: current.map(|c| c.etag.clone()),
+                        body_len: o.body_len,
+                        crc32c: o.crc32c,
+                        storage_class: o.storage_class.clone(),
                         claim: claim(*w, recorded, current, versions_of(&o.data_key)),
                     }
                 })
                 .collect(),
         })
-        .collect();
+        .collect::<Vec<ManifestInventory>>();
+
+    let mut repair_blockers = Vec::new();
+    if !inp.versioning_enabled {
+        repair_blockers.push("bucket versioning is not Enabled".to_owned());
+    }
+    if !inp.unreadable_manifests.is_empty() {
+        repair_blockers.push(format!(
+            "{} unreadable or mismatched manifest(s)",
+            inp.unreadable_manifests.len()
+        ));
+    }
+    if inp.keep_window_ms.is_none() {
+        repair_blockers
+            .push("no --keep-window given: manifests are not classified by grid".to_owned());
+    }
+    for inv in &manifest_inventory {
+        for o in &inv.objects {
+            if o.claim.version_id.is_none() {
+                repair_blockers.push(format!(
+                    "no object version holds the recorded bytes of {} (window {}-{})",
+                    o.key, inv.window_start_ms, inv.window_end_ms
+                ));
+            }
+        }
+    }
 
     GroupAudit {
         account: inp.account.to_owned(),
@@ -407,6 +454,7 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         multi_window_keys,
         changed_objects,
         manifest_inventory,
+        repair_blockers,
     }
 }
 
@@ -601,6 +649,28 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
                     }
                 }
             }
+        }
+        if g.repair_blockers.is_empty() {
+            let off = g
+                .manifest_inventory
+                .iter()
+                .filter(|m| m.on_kept_grid == Some(false))
+                .count();
+            l.push(format!(
+                "  repair preconditions hold; {off} manifest(s) are off the --keep-window grid \
+                 (see --output json manifest_inventory)"
+            ));
+        } else {
+            l.push(format!(
+                "  repair blocked ({}): {}",
+                g.repair_blockers.len(),
+                g.repair_blockers
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
         }
         if !g.unreadable_manifests.is_empty() {
             l.push(format!(
@@ -897,6 +967,8 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             unreadable_manifests: unreadable,
             objects: &objects,
             versions: versions.as_ref(),
+            keep_window_ms: args.keep_window,
+            versioning_enabled: report.versioning == "Enabled",
         }));
     }
 
@@ -996,6 +1068,8 @@ mod tests {
             unreadable_manifests: Vec::new(),
             objects,
             versions,
+            keep_window_ms: Some(DAY),
+            versioning_enabled: true,
         })
     }
 
@@ -1208,6 +1282,8 @@ mod tests {
             unreadable_manifests: vec!["k (bad json)".into()],
             objects: &objects,
             versions: None,
+            keep_window_ms: None,
+            versioning_enabled: false,
         });
         assert!(g.affected());
     }
@@ -1351,6 +1427,76 @@ mod tests {
         assert_eq!(o.key, key(D + H, 0));
         assert_eq!(o.claim.status, ClaimStatus::Current);
         assert_eq!(o.claim.version_id.as_deref(), Some("v9"));
+    }
+
+    #[test]
+    fn kept_grid_classification_and_repair_blockers() {
+        // Codex R6 High: classify by grid identity, not observed length, and
+        // say why a repair must not start.
+        assert!(
+            s4logs_drain::windows(D + 21 * H, D + DAY, 7 * H)
+                .is_ok_and(|ws| ws == vec![w(D + 21 * H, D + DAY)]),
+            "a day-end remainder is on its own grid"
+        );
+        let day = w(D, D + DAY);
+        let ms = vec![
+            (day, Some(manifest(day, &[(key(D, 0), "day")]))),
+            (
+                w(D, D + H),
+                Some(manifest(w(D, D + H), &[(key(D, 0), "h0")])),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D, 0), obj("h0"))]);
+        let versions = BTreeMap::from([(
+            key(D, 0),
+            vec![
+                VersionInfo {
+                    version_id: "v2".into(),
+                    etag: "h0".into(),
+                    is_latest: true,
+                    delete_marker: false,
+                },
+                VersionInfo {
+                    version_id: "v1".into(),
+                    etag: "day".into(),
+                    is_latest: false,
+                    delete_marker: false,
+                },
+            ],
+        )]);
+        let g = run(&ms, &objects, Some(&versions));
+        let grid: Vec<_> = g
+            .manifest_inventory
+            .iter()
+            .map(|m| m.on_kept_grid)
+            .collect();
+        assert_eq!(grid, vec![Some(true), Some(false)], "24h kept, 1h off-grid");
+        assert!(g.repair_blockers.is_empty(), "{:?}", g.repair_blockers);
+        assert_eq!(g.manifest_inventory[0].objects[0].body_len, 1);
+
+        // Without versions, or with versioning off, the repair is blocked.
+        let g = run(&ms, &objects, None);
+        assert!(
+            g.repair_blockers
+                .iter()
+                .any(|b| b.contains("no object version"))
+        );
+        let g = analyze_group(GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests: &ms,
+            unreadable_manifests: Vec::new(),
+            objects: &objects,
+            versions: Some(&versions),
+            keep_window_ms: None,
+            versioning_enabled: false,
+        });
+        assert!(g.repair_blockers.iter().any(|b| b.contains("not Enabled")));
+        assert!(
+            g.repair_blockers
+                .iter()
+                .any(|b| b.contains("--keep-window"))
+        );
     }
 
     #[test]

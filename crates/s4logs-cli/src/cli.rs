@@ -460,6 +460,12 @@ pub struct AuditArchiveArgs {
     #[arg(long)]
     pub log_group: Option<String>,
 
+    /// The --window whose grid you keep when repairing (e.g. 24h): marks each
+    /// manifest on or off that grid in the JSON inventory and is required
+    /// before the repair in docs/archive-overwrite-recovery.md
+    #[arg(long, value_parser = timearg::parse_duration_ms)]
+    pub keep_window: Option<i64>,
+
     /// Output format
     #[arg(long, value_enum, default_value_t = ReportOutput::Table)]
     pub output: ReportOutput,
