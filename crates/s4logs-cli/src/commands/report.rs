@@ -759,7 +759,10 @@ mod tests {
         let text = group_lines(&r).join("\n");
         assert!(text.contains("2 window(s) re-drain"), "{text}");
         assert!(text.contains("[lower bound]"), "{text}");
-        assert!(text.contains("priced on the S3 side (4 recorded PUT(s)"), "{text}");
+        assert!(
+            text.contains("priced on the S3 side (4 recorded PUT(s)"),
+            "{text}"
+        );
         assert_eq!(r.counted_compressed_bytes, 2 * g);
     }
 
