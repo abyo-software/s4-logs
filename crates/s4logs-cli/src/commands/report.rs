@@ -90,8 +90,9 @@ pub struct GroupReport {
     /// Objects excluded as duplicates of already-counted spans.
     pub duplicate_objects: u64,
     pub duplicate_raw_bytes: u64,
-    /// Objects excluded because they straddle the edge of an overlap, so their
-    /// duplicated share is unknown. Non-zero makes the totals a lower bound.
+    /// Objects excluded because their recorded time range cannot be
+    /// classified (it straddles an overlap edge, or counted objects cover only
+    /// part of it). Non-zero makes the totals a lower bound.
     pub unresolved_overlap_objects: u64,
     pub unresolved_overlap_raw_bytes: u64,
     pub unresolved_overlap_compressed_bytes: u64,
@@ -339,7 +340,7 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
     };
     if g.compressed_bytes != g.counted_compressed_bytes {
         lines.push(format!(
-            "  bytes   : {} raw -> {} compressed{ratio}; {} stored in S3 ({} object version(s), re-drained copies included)",
+            "  bytes   : {} raw -> {} compressed{ratio}; {} stored in S3 ({} recorded PUT(s), re-drained copies included)",
             format_bytes(g.raw_bytes),
             format_bytes(g.counted_compressed_bytes),
             format_bytes(g.compressed_bytes),
@@ -356,7 +357,7 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
         lines.push(format!(
             "  overlap : {} window(s) re-drain time already covered ({:.1} h); \
              {} probable duplicate manifest reference(s) ({} known raw) excluded by time \
-             range; the S3 side prices each recorded object version once",
+             range; the S3 side prices every recorded PUT",
             g.overlapping_windows,
             g.overlap_ms as f64 / 3_600_000.0,
             g.duplicate_objects,
@@ -364,8 +365,8 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
         ));
         if g.unresolved_overlap_objects > 0 {
             lines.push(format!(
-                "            {} object(s) ({} known raw) straddle an overlap edge and are \
-                 excluded from the CloudWatch side [lower bound]",
+                "            {} object(s) ({} known raw) could not be classified from the \
+                 recorded time ranges and are excluded from the CloudWatch side [lower bound]",
                 g.unresolved_overlap_objects,
                 format_bytes(g.unresolved_overlap_raw_bytes)
             ));
@@ -756,7 +757,7 @@ mod tests {
         let text = group_lines(&r).join("\n");
         assert!(text.contains("2 window(s) re-drain"), "{text}");
         assert!(text.contains("[lower bound]"), "{text}");
-        assert!(text.contains("stored in S3 (4 object version(s)"), "{text}");
+        assert!(text.contains("stored in S3 (4 recorded PUT(s)"), "{text}");
         assert_eq!(r.counted_compressed_bytes, 2 * g);
     }
 
@@ -785,7 +786,7 @@ mod tests {
         assert_eq!(r.unresolved_overlap_raw_bytes, 300);
         assert_eq!(r.coverage_to_ms, Some(DAY0 + 5 * HOUR));
         let text = group_lines(&r).join("\n");
-        assert!(text.contains("straddle an overlap edge"), "{text}");
+        assert!(text.contains("could not be classified"), "{text}");
         assert!(text.contains("[lower bound]"), "{text}");
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["unresolved_overlap_raw_bytes"], 300);

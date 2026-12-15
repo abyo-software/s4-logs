@@ -27,14 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   window already counted, where counted objects' time ranges cover that
   time, is excluded from the CloudWatch side as a probable duplicate (if the
   earlier window archived nothing there, the object is counted); an object
-  that straddles the edge of the overlap cannot be split, so it is excluded
-  and reported. Both are time-range judgements, not content comparisons
+  that straddles the edge of the overlap, or that counted objects cover only
+  in part, cannot be split, so it is excluded and reported. Both are time-range judgements, not content comparisons
   (manifests carry no event ids), so any exclusion marks the savings line
   `[lower bound]`. The S3 side now prices every
   distinct stored object, duplicates included, because they are still
   billed, and a key rewritten by a cross-grid re-drain is priced once per
-  object version a manifest records (`data_key`, `crc32c`, `body_len`): a
-  versioned bucket keeps and bills every version; on an unversioned bucket
+  PUT a manifest records (identical bytes included): a versioned bucket
+  keeps and bills every version; on an unversioned bucket
   this overstates the S3 side, which only lowers the savings estimate). An
   object inside already-counted time is a probable duplicate only when the
   counted objects' time ranges span all of it, and unresolved when they
