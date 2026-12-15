@@ -326,6 +326,7 @@ impl ObjectStore {
     pub async fn list_keys(&self, key_prefix: &str) -> Result<Vec<String>, ObjStoreError> {
         let mut keys = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
         loop {
             let page = self
                 .client
@@ -345,6 +346,15 @@ impl ObjectStore {
             // (MinIO, LocalStack) are inconsistent about the boolean, but a
             // present token always means another page.
             token = page.next_continuation_token().map(str::to_owned);
+            // A repeated (or empty) token would loop forever on a faulty
+            // endpoint: surface it like an uncontinuable page.
+            if let Some(t) = &token
+                && (t.is_empty() || !seen.insert(t.clone()))
+            {
+                return Err(ObjStoreError::ListTruncated {
+                    prefix: key_prefix.to_owned(),
+                });
+            }
             if token.is_none() {
                 // No way to continue: a page that still claims truncation
                 // would mean silently dropped keys — surface it instead.
@@ -722,6 +732,24 @@ mod tests {
         assert!(
             matches!(err, ObjStoreError::ListTruncated { ref prefix } if prefix == "s4logs/data/"),
             "expected ListTruncated, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_keys_repeated_token_is_typed_error() {
+        // A cycling continuation token must not loop forever.
+        let rule = mock!(aws_sdk_s3::Client::list_objects_v2).then_output(|| {
+            ListObjectsV2Output::builder()
+                .contents(Object::builder().key("s4logs/data/a").build())
+                .is_truncated(true)
+                .next_continuation_token("same")
+                .build()
+        });
+        let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&rule]);
+        let err = store(client).list_keys("s4logs/data/").await.unwrap_err();
+        assert!(
+            matches!(err, ObjStoreError::ListTruncated { .. }),
+            "{err:?}"
         );
     }
 

@@ -189,11 +189,17 @@ pub struct AuditReport {
     /// `…/account=…/loggroup=…/window=<start>-<end>.json` (not audited, so
     /// reported as findings).
     pub unparsed_manifest_keys: Vec<String>,
+    /// Manifest keys whose latest version is a delete marker (versioned
+    /// buckets): a deleted manifest can hide an overwrite, so it is a
+    /// finding. An unversioned bucket cannot show deleted manifests.
+    pub deleted_manifest_keys: Vec<String>,
 }
 
 impl AuditReport {
     fn has_findings(&self) -> bool {
-        self.affected_groups().next().is_some() || !self.unparsed_manifest_keys.is_empty()
+        self.affected_groups().next().is_some()
+            || !self.unparsed_manifest_keys.is_empty()
+            || !self.deleted_manifest_keys.is_empty()
     }
 
     fn affected_groups(&self) -> impl Iterator<Item = &GroupAudit> {
@@ -592,7 +598,20 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
             l.push(format!("    {k}"));
         }
     }
-    if affected.is_empty() && r.unparsed_manifest_keys.is_empty() {
+    if !r.deleted_manifest_keys.is_empty() {
+        l.push(format!(
+            "  DELETED MANIFESTS (latest version is a delete marker; their windows may hide \
+             an overwrite, inspect the previous version): {}",
+            r.deleted_manifest_keys.len()
+        ));
+        for k in &r.deleted_manifest_keys {
+            l.push(format!("    {k}"));
+        }
+    }
+    if affected.is_empty()
+        && r.unparsed_manifest_keys.is_empty()
+        && r.deleted_manifest_keys.is_empty()
+    {
         l.push("  clean: no overlapping manifest windows and no overwritten objects".to_owned());
         return l;
     }
@@ -951,7 +970,17 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             .push(ManifestRef { key, window });
     }
 
-    if groups.is_empty() && unparsed.is_empty() {
+    let deleted_manifest_keys: Vec<String> = if list_versions_too {
+        list_versions(&s3, &bucket, &manifest_root)
+            .await?
+            .into_iter()
+            .filter(|(_, vs)| vs.iter().any(|v| v.is_latest && v.delete_marker))
+            .map(|(k, _)| k)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if groups.is_empty() && unparsed.is_empty() && deleted_manifest_keys.is_empty() {
         // A mistyped --prefix / --account / --log-group must not read as
         // "clean".
         return Err(UsageError(format!(
@@ -970,6 +999,7 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
         groups_scanned: groups.len(),
         groups: Vec::new(),
         unparsed_manifest_keys: unparsed,
+        deleted_manifest_keys,
     };
     for ((account, log_group), refs) in &groups {
         let mut manifests = Vec::with_capacity(refs.len());
@@ -1211,6 +1241,7 @@ mod tests {
             groups_scanned: 1,
             groups: vec![g],
             unparsed_manifest_keys: Vec::new(),
+            deleted_manifest_keys: Vec::new(),
         })
         .join("\n");
         assert!(text.contains("OVERLAPPING MANIFEST WINDOWS"), "{text}");
@@ -1235,6 +1266,7 @@ mod tests {
             groups_scanned: 1,
             groups: vec![g],
             unparsed_manifest_keys: Vec::new(),
+            deleted_manifest_keys: Vec::new(),
         })
         .join("\n");
         assert!(
@@ -1374,6 +1406,7 @@ mod tests {
                 groups_scanned: 1,
                 groups: vec![g],
                 unparsed_manifest_keys: Vec::new(),
+                deleted_manifest_keys: Vec::new(),
             })
             .join("\n");
             assert_eq!(text.contains("put-object"), expect_cmd, "{status}: {text}");
@@ -1398,11 +1431,23 @@ mod tests {
             unparsed_manifest_keys: vec![
                 "s4logs/manifest/account=1/loggroup=%2Fg/window=x.json".into(),
             ],
+            deleted_manifest_keys: Vec::new(),
         };
         assert!(r.has_findings());
         let text = report_lines(&r).join("\n");
         assert!(text.contains("UNPARSEABLE KEYS"), "{text}");
         assert!(!text.contains("clean"), "{text}");
+
+        // Codex R9 High: a deleted manifest is a finding too.
+        let r = AuditReport {
+            unparsed_manifest_keys: Vec::new(),
+            deleted_manifest_keys: vec![
+                "s4logs/manifest/account=1/loggroup=%2Fg/window=1-2.json".into(),
+            ],
+            ..r
+        };
+        assert!(r.has_findings());
+        assert!(report_lines(&r).join("\n").contains("DELETED MANIFESTS"));
     }
 
     #[test]

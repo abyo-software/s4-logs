@@ -653,8 +653,11 @@ impl FollowJob {
         }
 
         // Reconcile sweep (DESIGN.md §15.1 item 3).
-        let sweep_ran_now = sweep_due(last_sweep, now, self.opts.reconcile_every_ms);
-        if sweep_ran_now {
+        // Groups whose sweep refusal was just logged (or backed off, logged
+        // there); every other unresolved sweep refusal is logged below.
+        let mut refused_this_tick: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if sweep_due(last_sweep, now, self.opts.reconcile_every_ms) {
             // Re-arm regardless of outcome: a persistently failing sweep
             // must not turn every subsequent tick into a full re-page.
             self.last_sweep_ms = Some(now);
@@ -668,6 +671,7 @@ impl FollowJob {
                     match self.refused.get(&(n.clone(), RefusalSource::Sweep)) {
                         Some(r) if now < r.next_retry_ms && now >= r.refused_at_ms => {
                             backed_off += 1;
+                            refused_this_tick.insert(n.clone());
                             tracing::warn!(
                                 log_group = %n,
                                 attempts = r.attempts,
@@ -681,6 +685,7 @@ impl FollowJob {
                     }
                 }
                 let sweep = self.run_sweep(&sweep_groups, from, to, backed_off).await;
+                refused_this_tick.extend(sweep.refused.iter().map(|(n, _)| n.clone()));
                 // A later successful sweep does not clear a sweep refusal: its
                 // range moves forward, so the conflict may simply have aged out
                 // of --reconcile-depth without being repaired. It stays until
@@ -700,7 +705,7 @@ impl FollowJob {
         }
 
         for ((n, src), r) in &self.refused {
-            if *src == RefusalSource::Sweep && !sweep_ran_now {
+            if *src == RefusalSource::Sweep && !refused_this_tick.contains(n) {
                 tracing::warn!(
                     log_group = %n,
                     attempts = r.attempts,

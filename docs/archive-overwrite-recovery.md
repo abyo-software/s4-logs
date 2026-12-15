@@ -23,9 +23,13 @@ It needs only S3 read permissions (`s3:ListBucket`, `s3:GetObject`,
 `s3:GetBucketVersioning`, `s3:ListBucketVersions`). Exit 0 means clean;
 exit 4 means it found something. It needs `s3:GetBucketVersioning` (exit 1 without it). It reads every
 manifest (one GET each) and
-compares each recorded ETag with the object's current ETag. A manifest it
-cannot read, or one that recorded no ETag, is reported as a finding and
-never counts as clean. For each affected group it reports:
+compares each recorded ETag with the object's current ETag. A manifest
+whose contents are malformed, inconsistent or recorded no ETag is a finding
+(exit 4); an S3 request that fails is an error (exit 1). Neither counts as
+clean. On a versioned bucket, a manifest whose latest version is a delete
+marker is also a finding. On an unversioned bucket, a manifest that was
+deleted leaves no trace, so a clean result cannot rule out an overwrite
+hidden that way. For each affected group it reports:
 
 - the ranges where manifests of different window sizes overlap;
 - each data object that more than one window could have written, with every
@@ -102,8 +106,9 @@ version.
 objects in the damaged range can hold events the kept grid lacks (late
 arrivals), possibly only in older versions. `restore` and `grep` read only
 current versions, so they cannot prove that nothing would be lost. Leave
-the other grid in place. `grep` and `restore` then return events from the
-overlap twice, and 1.4.0 keeps refusing drains and retention changes that
+the other grid in place. `grep` and `restore` may then return some events
+from the overlap twice (where distinct objects of both grids cover the same
+time), and 1.4.0 keeps refusing drains and retention changes that
 touch the range. This is the safe state. `audit-archive` keeps reporting
 the overlap (exit 4) until the other grid is removed.
 
