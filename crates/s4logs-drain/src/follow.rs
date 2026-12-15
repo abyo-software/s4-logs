@@ -261,7 +261,7 @@ impl FollowSummary {
         self.compressed_bytes += rep.compressed_bytes;
         self.objects_written += rep.objects_written;
         if let Some(sweep) = &rep.sweep {
-            if sweep.groups_failed == 0 && sweep.refused.is_empty() {
+            if sweep.groups_failed == 0 && sweep.refused.is_empty() && sweep.backed_off == 0 {
                 self.sweeps_ok += 1;
             } else {
                 self.sweeps_failed += 1;
@@ -287,6 +287,8 @@ struct SweepOutcome {
     refused: Vec<(String, OverlapRefusal)>,
     /// Groups whose sweep succeeded (clears their sweep refusal).
     succeeded: Vec<String>,
+    /// Groups left out because their sweep refusal is still backing off.
+    backed_off: u64,
 }
 
 /// One tick's outcome (internal; aggregated into [`FollowSummary`]).
@@ -655,16 +657,25 @@ impl FollowJob {
                 sweep_range(now, self.opts.reconcile_depth_ms, self.opts.min_age_ms)
             {
                 // Groups whose sweep is still backing off are not re-paged.
-                let sweep_groups: Vec<(String, crate::cw::LogGroupInfo)> = groups
-                    .iter()
-                    .filter(|(n, _)| {
-                        self.refused
-                            .get(&(n.clone(), RefusalSource::Sweep))
-                            .is_none_or(|r| now >= r.next_retry_ms)
-                    })
-                    .cloned()
-                    .collect();
-                let sweep = self.run_sweep(&sweep_groups, from, to).await;
+                let mut sweep_groups = Vec::new();
+                let mut backed_off = 0u64;
+                for (n, info) in &groups {
+                    match self.refused.get(&(n.clone(), RefusalSource::Sweep)) {
+                        Some(r) if now < r.next_retry_ms => {
+                            backed_off += 1;
+                            tracing::warn!(
+                                log_group = %n,
+                                attempts = r.attempts,
+                                retry_in_ms = r.next_retry_ms - now,
+                                reason = %r.reason,
+                                "follow: reconcile sweep still refused (overlapping --window \
+                                 grid); backing off"
+                            );
+                        }
+                        _ => sweep_groups.push((n.clone(), info.clone())),
+                    }
+                }
+                let sweep = self.run_sweep(&sweep_groups, from, to, backed_off).await;
                 for name in &sweep.succeeded {
                     self.refused.remove(&(name.clone(), RefusalSource::Sweep));
                 }
@@ -700,6 +711,7 @@ impl FollowJob {
         groups: &[(String, crate::cw::LogGroupInfo)],
         from_ms: i64,
         to_ms: i64,
+        backed_off: u64,
     ) -> SweepOutcome {
         tracing::info!(
             from_ms,
@@ -717,6 +729,7 @@ impl FollowJob {
             appended: 0,
             refused: Vec::new(),
             succeeded: Vec::new(),
+            backed_off,
         };
         for (name, info) in groups {
             let Some((from, to)) = group_sweep_range(from_ms, to_ms, info.creation_time_ms) else {
@@ -768,7 +781,7 @@ impl FollowJob {
         }
         let result = if sweep.groups_failed > 0 {
             "error"
-        } else if !sweep.refused.is_empty() {
+        } else if !sweep.refused.is_empty() || sweep.backed_off > 0 {
             "refused"
         } else {
             "ok"
@@ -813,7 +826,9 @@ impl FollowJob {
         self.status.set(ok);
         let result = if ok { "ok" } else { "error" };
         metrics::counter!("s4logs_follow_ticks_total", "result" => result).increment(1);
-        metrics::gauge!(FOLLOW_GROUPS_REFUSED_METRIC).set(self.refused.len() as f64);
+        let groups: std::collections::HashSet<&str> =
+            self.refused.keys().map(|(n, _)| n.as_str()).collect();
+        metrics::gauge!(FOLLOW_GROUPS_REFUSED_METRIC).set(groups.len() as f64);
         if ok {
             metrics::gauge!("s4logs_follow_last_success_unix").set((rep.now_ms / 1000) as f64);
         }
@@ -1571,6 +1586,30 @@ mod tests {
         let rep = job.tick().await;
         assert!(job.refused.is_empty(), "unselected group pruned");
         assert!(rep.ok());
+    }
+
+    #[test]
+    fn a_sweep_that_skipped_backed_off_groups_is_not_ok() {
+        // Codex R4 Medium: leaving a refused group out of the sweep is not a
+        // successful sweep.
+        let rep = TickReport {
+            sweep: Some(SweepOutcome {
+                from_ms: 0,
+                to_ms: 1,
+                groups_ok: 1,
+                groups_failed: 0,
+                windows_reconciled: 0,
+                windows_drained: 0,
+                appended: 0,
+                refused: Vec::new(),
+                succeeded: vec!["/g/b".into()],
+                backed_off: 1,
+            }),
+            ..TickReport::default()
+        };
+        let mut summary = FollowSummary::default();
+        summary.absorb(&rep);
+        assert_eq!((summary.sweeps_ok, summary.sweeps_failed), (0, 1));
     }
 
     #[test]

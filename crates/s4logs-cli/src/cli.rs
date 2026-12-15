@@ -165,7 +165,9 @@ pub enum Cmd {
     /// window could have written and whether they were overwritten, bucket
     /// versioning and the versions of those keys. S3 reads only (ListObjectsV2,
     /// GetObject, GetBucketVersioning, ListObjectVersions), no CloudWatch.
-    /// Exit 0 clean, 4 findings, 1 error
+    /// Exit 0 clean, 4 findings, 2 no manifests in scope (check --prefix /
+    /// --account / --log-group) or other usage error, 1 runtime error.
+    /// Stop every writer to the prefix first: listings are not a snapshot
     AuditArchive(AuditArchiveArgs),
     /// Run the PutLogEvents-compatible gateway (Mode B)
     Serve(ServeArgs),

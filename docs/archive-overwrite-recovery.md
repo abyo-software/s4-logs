@@ -10,6 +10,10 @@ that existed only in the overwritten objects.
 
 ## 1. Check (read-only)
 
+Stop every writer to the bucket and prefix first (`drain` cron jobs,
+`drain --follow`): S3 listings are not a snapshot, so a drain that runs
+during the check can make the result wrong.
+
 ```bash
 s4logs audit-archive --bucket my-archive-bucket            # every group under --prefix
 s4logs audit-archive --bucket my-archive-bucket --log-group /app/api --output json
@@ -43,24 +47,26 @@ destroys the bytes that are there now. Re-enable versioning first
 Status=Enabled`). `audit-archive` prints a restore command only when
 versioning is Enabled.
 
-First stop every writer for the group: `drain` cron jobs, `drain --follow`,
-and anything else that drains into this bucket and prefix.
+Keep every writer stopped until the end.
 
 Choose the window size you keep for the range: normally the one your jobs
 keep using. The other window size is the *discarded* grid. Save the report:
-`s4logs audit-archive --log-group G --output json > audit.json`. Every
-claim in it carries `version_id`, the object version that holds the bytes
-that manifest recorded.
+`s4logs audit-archive --log-group G --output json > audit.json`. Its
+`manifest_inventory` lists every readable manifest with every object it
+claims, including objects that are still current. Each claim's `version_id`
+is the object version that holds the bytes that manifest recorded.
 
-1. **Quarantine first, before restoring anything.** For every object that a
-   discarded-grid manifest claims, including keys the kept grid also
-   claims, copy the version named by that claim's `version_id` to
+1. **Quarantine first, before restoring anything.** For every object in the
+   `manifest_inventory` entries of the discarded grid, including keys the
+   kept grid also claims, copy the version named by `claim.version_id` to
    `quarantine/<same key>`:
    ```bash
    aws s3api get-object --bucket B --key "K" --version-id "<claim version_id>" q.obj
    aws s3api put-object --bucket B --key "quarantine/K" --body q.obj
    ```
-   Copy the discarded manifests to `quarantine/<same key>` too. The
+   Copy the discarded manifests to `quarantine/<same key>` too. Then check
+   that every inventory object exists in the quarantine with the recorded
+   ETag (`aws s3api head-object`) before you delete anything. The
    quarantine keeps the archive layout, so
    `s4logs restore --prefix quarantine/<prefix> …` can read it.
 2. **Restore the kept grid.** For every kept-grid claim reported as

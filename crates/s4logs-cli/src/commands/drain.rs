@@ -260,7 +260,8 @@ fn exit_status(outcomes: &[(String, Outcome)]) -> Result<()> {
     }
     if !refused.is_empty() {
         return Err(RefusedError(format!(
-            "{} of {} log group(s) refused (overlapping --window grid, nothing written): {}",
+            "{} of {} log group(s) refused (overlapping --window grid; nothing written for \
+             the refused group(s), other groups completed): {}",
             refused.len(),
             outcomes.len(),
             refused.join(", ")

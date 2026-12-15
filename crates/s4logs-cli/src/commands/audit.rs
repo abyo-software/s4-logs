@@ -124,6 +124,24 @@ pub struct GroupAudit {
     /// Other objects claimed by manifests in an overlap cluster that are
     /// missing or whose ETag no longer matches.
     pub changed_objects: Vec<KeyAudit>,
+    /// Every readable manifest with every object it claims (current ETag,
+    /// claim status, version id): the complete inventory to quarantine
+    /// from before a repair.
+    pub manifest_inventory: Vec<ManifestInventory>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ManifestInventory {
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub objects: Vec<InventoryObject>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InventoryObject {
+    pub key: String,
+    pub current_etag: Option<String>,
+    pub claim: Claim,
 }
 
 impl GroupAudit {
@@ -357,6 +375,29 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         }
     }
 
+    let manifest_inventory = inp
+        .manifests
+        .iter()
+        .filter_map(|(w, m)| m.as_ref().map(|m| (w, m)))
+        .map(|(w, m)| ManifestInventory {
+            window_start_ms: w.start_ms,
+            window_end_ms: w.end_ms,
+            objects: m
+                .objects
+                .iter()
+                .map(|o| {
+                    let current = inp.objects.get(&o.data_key);
+                    let recorded = o.etag.as_deref().map(norm_etag).filter(|e| !e.is_empty());
+                    InventoryObject {
+                        key: o.data_key.clone(),
+                        current_etag: current.map(|c| c.etag.clone()),
+                        claim: claim(*w, recorded, current, versions_of(&o.data_key)),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+
     GroupAudit {
         account: inp.account.to_owned(),
         log_group: inp.log_group.to_owned(),
@@ -365,6 +406,7 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         overlap_clusters: clusters,
         multi_window_keys,
         changed_objects,
+        manifest_inventory,
     }
 }
 
@@ -372,18 +414,47 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
 /// problem makes the manifest unverifiable: duplicate data keys would mask
 /// each other in the analysis, and a record total that does not match its
 /// objects means the object list cannot be trusted.
-pub fn manifest_problems(m: &Manifest) -> Vec<String> {
+pub fn manifest_problems(m: &Manifest, data_prefix: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut keys = BTreeSet::new();
     for o in &m.objects {
         if !keys.insert(o.data_key.as_str()) {
             out.push(format!("duplicate data_key {}", o.data_key));
         }
+        // The key must belong to this group and be named after this
+        // window's start (`{start}-…` base or reconcile name).
+        let rest = o.data_key.strip_prefix(data_prefix);
+        let well_formed = rest.is_some_and(|r| {
+            let mut parts = r.split('/');
+            let dt = parts.next().is_some_and(|d| d.starts_with("dt="));
+            let file = parts.next();
+            dt && parts.next().is_none()
+                && file.is_some_and(|f| f.ends_with(".jsonl.zst"))
+                && key_window_start(&o.data_key) == Some(m.window_start_ms)
+        });
+        if !well_formed {
+            out.push(format!(
+                "data_key {} is not an object of this group named after window start {}",
+                o.data_key, m.window_start_ms
+            ));
+        }
+        if o.min_ts > o.max_ts || o.min_ts < m.window_start_ms || o.max_ts >= m.window_end_ms {
+            out.push(format!(
+                "object {} time range {}..={} is outside the window",
+                o.data_key, o.min_ts, o.max_ts
+            ));
+        }
+        if o.record_count == 0 {
+            out.push(format!("object {} has no records", o.data_key));
+        }
     }
-    let sum: u64 = m.objects.iter().map(|o| o.record_count).sum();
-    if sum != m.record_count {
+    let sum = m
+        .objects
+        .iter()
+        .try_fold(0u64, |acc, o| acc.checked_add(o.record_count));
+    if sum != Some(m.record_count) {
         out.push(format!(
-            "record_count {} but objects hold {sum}",
+            "record_count {} does not match the objects ({sum:?})",
             m.record_count
         ));
     }
@@ -725,6 +796,12 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
                 .map(str::to_owned)?;
             Some((window, log_group, account))
         });
+        // Only canonical keys are audited: reconstruct and compare.
+        let parsed = parsed.filter(|(w, g, a)| {
+            w.start_ms < w.end_ms
+                && s4logs_core::layout::manifest_key(&global.prefix, a, g, w.start_ms, w.end_ms)
+                    == key
+        });
         let Some((window, log_group, account)) = parsed else {
             unparsed.push(key);
             continue;
@@ -781,7 +858,10 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
                         && m.window_start_ms == r.window.start_ms
                         && m.window_end_ms == r.window.end_ms =>
                 {
-                    let problems = manifest_problems(&m);
+                    let problems = manifest_problems(
+                        &m,
+                        &data_group_prefix(&global.prefix, account, log_group),
+                    );
                     if problems.is_empty() {
                         manifests.push((r.window, Some(m)));
                     } else {
@@ -851,6 +931,7 @@ mod tests {
     const H: i64 = 3_600_000;
     const DAY: i64 = 24 * H;
     const PFX: &str = "s4logs/data/account=1/loggroup=%2Fg/dt=2024-06-05/";
+    const PFX_GROUP: &str = "s4logs/data/account=1/loggroup=%2Fg/";
 
     fn w(s: i64, e: i64) -> Window {
         Window {
@@ -1187,20 +1268,76 @@ mod tests {
         // Codex R3 Medium: duplicate keys / record totals must not pass.
         let win = w(D, D + H);
         let ok = manifest(win, &[(key(D, 0), "a")]);
-        assert!(manifest_problems(&ok).is_empty());
+        assert!(manifest_problems(&ok, PFX_GROUP).is_empty());
         let mut dup = manifest(win, &[(key(D, 0), "a"), (key(D, 0), "b")]);
         assert!(
-            manifest_problems(&dup)
+            manifest_problems(&dup, PFX_GROUP)
                 .iter()
                 .any(|p| p.contains("duplicate"))
         );
         dup.objects.pop();
         dup.record_count = 5;
         assert!(
-            manifest_problems(&dup)
+            manifest_problems(&dup, PFX_GROUP)
                 .iter()
                 .any(|p| p.contains("record_count 5"))
         );
+    }
+
+    #[test]
+    fn foreign_or_out_of_window_objects_are_reported() {
+        // Codex R4 High: a manifest claiming another window's object, or
+        // timestamps outside its window, is not proof of coverage.
+        let win = w(D + H, D + 2 * H);
+        let foreign = manifest(win, &[(key(D, 0), "a")]);
+        assert!(
+            manifest_problems(&foreign, PFX_GROUP)
+                .iter()
+                .any(|p| p.contains("not an object of this group"))
+        );
+        let other_group = manifest(
+            win,
+            &[(
+                format!(
+                    "s4logs/data/account=1/loggroup=%2Fh/dt=2024-06-05/{}-000000.jsonl.zst",
+                    D + H
+                ),
+                "a",
+            )],
+        );
+        assert!(!manifest_problems(&other_group, PFX_GROUP).is_empty());
+        let mut out_of_window = manifest(win, &[(key(D + H, 0), "a")]);
+        out_of_window.objects[0].max_ts = D + 3 * H;
+        assert!(
+            manifest_problems(&out_of_window, PFX_GROUP)
+                .iter()
+                .any(|p| p.contains("outside the window"))
+        );
+        assert!(manifest_problems(&manifest(win, &[(key(D + H, 0), "a")]), PFX_GROUP).is_empty());
+    }
+
+    #[test]
+    fn inventory_lists_every_claimed_object_with_its_version() {
+        // Codex R4 High: unique, current objects must be in the inventory.
+        let h1 = w(D + H, D + 2 * H);
+        let ms = vec![(h1, Some(manifest(h1, &[(key(D + H, 0), "h1")])))];
+        let objects = BTreeMap::from([(key(D + H, 0), obj("h1"))]);
+        let versions = BTreeMap::from([(
+            key(D + H, 0),
+            vec![VersionInfo {
+                version_id: "v9".into(),
+                etag: "h1".into(),
+                is_latest: true,
+                delete_marker: false,
+            }],
+        )]);
+        let g = run(&ms, &objects, Some(&versions));
+        assert!(!g.affected());
+        assert_eq!(g.manifest_inventory.len(), 1);
+        let o = &g.manifest_inventory[0].objects[0];
+        assert_eq!(o.key, key(D + H, 0));
+        assert_eq!(o.claim.status, ClaimStatus::Current);
+        assert_eq!(o.claim.version_id.as_deref(), Some("v9"));
     }
 
     #[test]
