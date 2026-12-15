@@ -251,7 +251,7 @@ impl FollowSummary {
         self.compressed_bytes += rep.compressed_bytes;
         self.objects_written += rep.objects_written;
         if let Some(sweep) = &rep.sweep {
-            if sweep.groups_failed == 0 {
+            if sweep.groups_failed == 0 && sweep.refused.is_empty() {
                 self.sweeps_ok += 1;
             } else {
                 self.sweeps_failed += 1;
@@ -729,10 +729,12 @@ impl FollowJob {
                 }
             }
         }
-        let result = if sweep.groups_failed == 0 {
-            "ok"
-        } else {
+        let result = if sweep.groups_failed > 0 {
             "error"
+        } else if !sweep.refused.is_empty() {
+            "refused"
+        } else {
+            "ok"
         };
         metrics::counter!("s4logs_follow_reconcile_sweeps_total", "result" => result).increment(1);
         tracing::info!(
@@ -1499,6 +1501,13 @@ mod tests {
         assert_eq!(sweep.groups_failed, 0);
         assert_eq!(sweep.refused.len(), 1);
         assert_eq!(rep.groups_refused, 1);
+        let mut summary = FollowSummary::default();
+        summary.absorb(&rep);
+        assert_eq!(
+            (summary.sweeps_ok, summary.sweeps_failed),
+            (0, 1),
+            "Codex R2 Medium: a refused sweep is not ok"
+        );
         assert!(!rep.ok());
         assert!(job.refused.contains_key("/g/a"));
 

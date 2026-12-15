@@ -43,6 +43,9 @@ destroys the bytes that are there now. Re-enable versioning first
 Status=Enabled`). `audit-archive` prints a restore command only when
 versioning is Enabled.
 
+First stop every writer for the group: `drain` cron jobs, `drain --follow`,
+and anything else that drains into this bucket and prefix.
+
 Choose the window size you keep for the range: normally the one your jobs
 keep using. In the steps below, `K` is an object that the kept window's
 manifest claims and that `audit-archive` reported as `OVERWRITTEN`, and `V`
@@ -51,18 +54,31 @@ is the version the report printed for it.
 1. Restore the bytes of version `V`:
    ```bash
    aws s3api get-object --bucket B --key "K" --version-id "V" restored.obj
-   aws s3api put-object --bucket B --key "K" --body restored.obj
+   aws s3api put-object --bucket B --key "K" --body restored.obj \
+     [--storage-class <the manifest's storage_class, if it recorded one>]
    ```
    This avoids `copy-object`, whose `--copy-source` must be URL-encoded
-   (archive keys contain `%`).
+   (archive keys contain `%`). The new object's ETag equals the recorded one
+   only when the ETag is the MD5 of the body (no encryption, or SSE-S3).
+   With SSE-KMS or SSE-C the ETag changes, and `audit-archive` keeps
+   reporting the key as `OVERWRITTEN`. In that case, check instead that the
+   restored body's length and CRC32C match the manifest's `body_len` and
+   `crc32c`. Neither the checker nor this guide can update the manifest's
+   recorded ETag.
 2. Delete K's two sidecars, `index/…/<name>.jsonl.zst.s4index` and
    `….s4lts`. They describe the newer bytes. `grep` and `restore` fall back
    to reading the whole object, with a warning.
-3. Move the other window size's manifests in that range out of
-   `<prefix>/manifest/`, together with their data objects that the kept
-   manifests do not claim (and those objects' sidecars). They duplicate
-   the kept window's data. Copy them to a backup prefix first if you want
-   to keep them.
+3. Quarantine the other window size's manifests in that range, together
+   with their data objects that the kept manifests do not claim (and those
+   objects' sidecars). Copy each key to `quarantine/<same key>`, then delete
+   it from the archive. The quarantine keeps the archive layout, so
+   `s4logs restore --prefix quarantine/<prefix> …` can read it.
+   **Do not delete the quarantine yet.** Drains run at different times can
+   hold events that the kept window lacks (late arrivals). Compare the
+   events from `restore` on both prefixes over the range. Events found only
+   in the quarantine must be brought back, either with `drain --reconcile`
+   on the kept window while CloudWatch still has them, or by keeping the
+   quarantine as their archive.
 4. Run `s4logs audit-archive` again. It must report clean (exit 0).
 
 ## 3. Without versioning

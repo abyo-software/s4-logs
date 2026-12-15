@@ -145,9 +145,17 @@ pub struct AuditReport {
     pub versioning: String,
     pub groups_scanned: usize,
     pub groups: Vec<GroupAudit>,
+    /// Keys under the manifest prefix that do not parse as
+    /// `…/account=…/loggroup=…/window=<start>-<end>.json` (not audited, so
+    /// reported as findings).
+    pub unparsed_manifest_keys: Vec<String>,
 }
 
 impl AuditReport {
+    fn has_findings(&self) -> bool {
+        self.affected_groups().next().is_some() || !self.unparsed_manifest_keys.is_empty()
+    }
+
     fn affected_groups(&self) -> impl Iterator<Item = &GroupAudit> {
         self.groups.iter().filter(|g| g.affected())
     }
@@ -361,7 +369,16 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
         format!("  bucket versioning: {}", r.versioning),
     ];
     let affected: Vec<&GroupAudit> = r.affected_groups().collect();
-    if affected.is_empty() {
+    if !r.unparsed_manifest_keys.is_empty() {
+        l.push(format!(
+            "  UNPARSEABLE KEYS under the manifest prefix (not audited): {}",
+            r.unparsed_manifest_keys.len()
+        ));
+        for k in &r.unparsed_manifest_keys {
+            l.push(format!("    {k}"));
+        }
+    }
+    if affected.is_empty() && r.unparsed_manifest_keys.is_empty() {
         l.push("  clean: no overlapping manifest windows and no overwritten objects".to_owned());
         return l;
     }
@@ -510,6 +527,7 @@ async fn list_keys(
 ) -> Result<BTreeMap<String, ObjectInfo>> {
     let mut out = BTreeMap::new();
     let mut token: Option<String> = None;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     loop {
         let resp = s3
             .list_objects_v2()
@@ -537,6 +555,9 @@ async fn list_keys(
         )
         .with_context(|| format!("ListObjectsV2 s3://{bucket}/{prefix}"))?;
         match next {
+            Some(t) if !seen.insert(t.clone()) => {
+                anyhow::bail!("ListObjectsV2 s3://{bucket}/{prefix}: repeated page marker")
+            }
             Some(t) => token = Some(t),
             None => break,
         }
@@ -571,6 +592,7 @@ async fn list_versions(
     let mut out: BTreeMap<String, Vec<VersionInfo>> = BTreeMap::new();
     let mut key_marker: Option<String> = None;
     let mut vid_marker: Option<String> = None;
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     loop {
         let resp = s3
             .list_object_versions()
@@ -601,21 +623,25 @@ async fn list_versions(
                 });
             }
         }
-        if resp.is_truncated() != Some(true) {
-            break;
-        }
-        let prev = format!(
-            "{}\u{0}{}",
-            key_marker.as_deref().unwrap_or(""),
-            vid_marker.as_deref().unwrap_or("")
-        );
+        let truncated = resp.is_truncated() == Some(true);
         key_marker = resp.next_key_marker().map(str::to_owned);
         vid_marker = resp.next_version_id_marker().map(str::to_owned);
-        let next = key_marker
-            .as_ref()
-            .map(|k| format!("{k}\u{0}{}", vid_marker.as_deref().unwrap_or("")));
-        next_page_marker(next, true, Some(&prev))
-            .with_context(|| format!("ListObjectVersions s3://{bucket}/{prefix}"))?;
+        // Follow any marker the server returns (whatever IsTruncated says);
+        // fail on a truncated page without one, or on a repeated pair.
+        match &key_marker {
+            Some(k) if !k.is_empty() => {
+                let pair = (k.clone(), vid_marker.clone().unwrap_or_default());
+                if !seen.insert(pair) {
+                    anyhow::bail!(
+                        "ListObjectVersions s3://{bucket}/{prefix}: repeated page marker"
+                    );
+                }
+            }
+            _ if truncated => anyhow::bail!(
+                "ListObjectVersions s3://{bucket}/{prefix}: truncated page without a next marker"
+            ),
+            _ => break,
+        }
     }
     Ok(out)
 }
@@ -655,18 +681,18 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
 
     // (account, group) → manifest refs.
     let mut groups: BTreeMap<(String, String), Vec<ManifestRef>> = BTreeMap::new();
+    let mut unparsed = Vec::new();
     for key in list_keys(&s3, &bucket, &manifest_root).await?.into_keys() {
-        let Some(window) = parse_manifest_key_window(&key) else {
-            continue;
-        };
-        let Some(log_group) = parse_manifest_key_log_group(&key) else {
-            continue;
-        };
-        let Some(account) = key
-            .split('/')
-            .find_map(|s| s.strip_prefix("account="))
-            .map(str::to_owned)
-        else {
+        let parsed = parse_manifest_key_window(&key).and_then(|window| {
+            let log_group = parse_manifest_key_log_group(&key)?;
+            let account = key
+                .split('/')
+                .find_map(|s| s.strip_prefix("account="))
+                .map(str::to_owned)?;
+            Some((window, log_group, account))
+        });
+        let Some((window, log_group, account)) = parsed else {
+            unparsed.push(key);
             continue;
         };
         if !selector.matches(&log_group) {
@@ -678,12 +704,25 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             .push(ManifestRef { key, window });
     }
 
+    if groups.is_empty() && unparsed.is_empty() {
+        // A mistyped --prefix / --account / --log-group must not read as
+        // "clean".
+        return Err(UsageError(format!(
+            "no drain manifests found under s3://{bucket}/{manifest_root}{}; check --prefix, \
+             --account and --log-group",
+            args.log_group
+                .as_deref()
+                .map_or(String::new(), |g| format!(" for --log-group {g:?}"))
+        ))
+        .into());
+    }
     let mut report = AuditReport {
         bucket: bucket.clone(),
         prefix: global.prefix.clone(),
         versioning,
         groups_scanned: groups.len(),
         groups: Vec::new(),
+        unparsed_manifest_keys: unparsed,
     };
     for ((account, log_group), refs) in &groups {
         let mut manifests = Vec::with_capacity(refs.len());
@@ -751,9 +790,11 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
         }
     }
     let affected = report.affected_groups().count();
-    if affected > 0 {
+    if report.has_findings() {
         return Err(AuditFindings(format!(
-            "{affected} log group(s) have overlapping manifest windows or overwritten objects"
+            "{affected} log group(s) have overlapping manifest windows or overwritten objects, \
+             {} unparseable manifest key(s)",
+            report.unparsed_manifest_keys.len()
         ))
         .into());
     }
@@ -908,6 +949,7 @@ mod tests {
             versioning: "NeverEnabled".into(),
             groups_scanned: 1,
             groups: vec![g],
+            unparsed_manifest_keys: Vec::new(),
         })
         .join("\n");
         assert!(text.contains("OVERLAPPING MANIFEST WINDOWS"), "{text}");
@@ -931,6 +973,7 @@ mod tests {
             versioning: "Enabled".into(),
             groups_scanned: 1,
             groups: vec![g],
+            unparsed_manifest_keys: Vec::new(),
         })
         .join("\n");
         assert!(
@@ -1067,6 +1110,7 @@ mod tests {
                 versioning: status.into(),
                 groups_scanned: 1,
                 groups: vec![g],
+                unparsed_manifest_keys: Vec::new(),
             })
             .join("\n");
             assert_eq!(text.contains("put-object"), expect_cmd, "{status}: {text}");
@@ -1077,6 +1121,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unparseable_manifest_keys_are_findings() {
+        // Codex R2 High: discovery must not skip keys silently.
+        let r = AuditReport {
+            bucket: "b".into(),
+            prefix: "s4logs".into(),
+            versioning: "NeverEnabled".into(),
+            groups_scanned: 0,
+            groups: Vec::new(),
+            unparsed_manifest_keys: vec![
+                "s4logs/manifest/account=1/loggroup=%2Fg/window=x.json".into(),
+            ],
+        };
+        assert!(r.has_findings());
+        let text = report_lines(&r).join("\n");
+        assert!(text.contains("UNPARSEABLE KEYS"), "{text}");
+        assert!(!text.contains("clean"), "{text}");
     }
 
     #[test]

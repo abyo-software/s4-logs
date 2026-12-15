@@ -338,12 +338,24 @@ fn aggregate_lines(multi: &MultiDrainReport) -> Vec<String> {
         return Vec::new();
     }
     let mut lines = report_lines(&multi.aggregate());
-    let failed: Vec<&str> = multi.failures().map(|(g, _)| g).collect();
+    let (refused, failed): (Vec<_>, Vec<_>) = multi
+        .failures()
+        .partition(|(_, e)| e.overlap_refusal().is_some());
+    let names = |v: &[(&str, &s4logs_drain::DrainError)]| {
+        v.iter().map(|(g, _)| *g).collect::<Vec<_>>().join(", ")
+    };
     if !failed.is_empty() {
         lines.push(format!(
             "  FAILED groups ({}): {}",
             failed.len(),
-            failed.join(", ")
+            names(&failed)
+        ));
+    }
+    if !refused.is_empty() {
+        lines.push(format!(
+            "  REFUSED groups ({}, overlapping --window grid, nothing written): {}",
+            refused.len(),
+            names(&refused)
         ));
     }
     lines
@@ -633,6 +645,20 @@ mod tests {
         assert!(text.contains("2/3 log groups"), "{text}");
         assert!(text.contains("records : 12"), "{text}");
         assert!(text.contains("FAILED groups (1): /bad"), "{text}");
+        assert!(!text.contains("REFUSED"), "{text}");
+
+        // Codex R2 Low: refusals get their own footer, not FAILED.
+        let mut multi = multi;
+        multi.groups.push(GroupDrainResult {
+            log_group: "/refused".into(),
+            result: Err(DrainError::OverlappingWindow(Box::new(refusal()))),
+        });
+        let text = aggregate_lines(&multi).join("\n");
+        assert!(text.contains("FAILED groups (1): /bad"), "{text}");
+        assert!(
+            text.contains("REFUSED groups (1, overlapping --window grid"),
+            "{text}"
+        );
     }
 
     fn refusal() -> OverlapRefusal {
