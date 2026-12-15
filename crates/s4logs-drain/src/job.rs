@@ -413,9 +413,9 @@ impl DrainJob {
     /// off — that is the idempotency story, not partial-failure bookkeeping).
     pub async fn run(&self) -> Result<DrainReport, DrainError> {
         let (from, to) = self.resolve_range().await?;
-        let shards = self.compute_shards().await?;
         let wins = windows(from, to, self.opts.window_ms)?;
         self.refuse_overlapping_grid(&wins).await?;
+        let shards = self.compute_shards().await?;
         let mut report = DrainReport {
             log_group: self.opts.log_group.clone(),
             dry_run: self.opts.dry_run,
@@ -441,7 +441,8 @@ impl DrainJob {
         Ok(report)
     }
 
-    /// Refuse, before any CloudWatch read or S3 write, to drain a window that
+    /// Refuse, before any S3 write or event read (only the range resolution
+    /// may have called CloudWatch), to drain a window that
     /// overlaps an existing manifest's window without matching it exactly.
     ///
     /// Base data objects are named `{window_start_ms}-{seq}`, so a window with
@@ -449,7 +450,7 @@ impl DrainJob {
     /// `--window`) would overwrite the existing window's objects while its
     /// manifest kept claiming them; any other overlap archives the same
     /// events twice. Re-run with the `--window` the range was drained with.
-    async fn refuse_overlapping_grid(&self, wins: &[Window]) -> Result<(), DrainError> {
+    pub(crate) async fn refuse_overlapping_grid(&self, wins: &[Window]) -> Result<(), DrainError> {
         let opts = &self.opts;
         let prefix = manifest_group_prefix(self.sink.key_prefix(), &opts.account, &opts.log_group);
         let existing: Vec<Window> = self

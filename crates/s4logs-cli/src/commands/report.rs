@@ -99,7 +99,6 @@ pub struct GroupReport {
     pub stored_objects: u64,
     /// Compressed bytes of the counted objects only (the compression-ratio
     /// denominator, so the ratio compares like with like).
-    #[serde(skip)]
     pub counted_compressed_bytes: u64,
 }
 
@@ -313,15 +312,26 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
         ),
         None => String::new(),
     };
-    lines.push(format!(
-        "  bytes   : {} raw -> {} compressed{ratio}",
-        format_bytes(g.raw_bytes),
-        format_bytes(g.compressed_bytes)
-    ));
+    if g.stored_objects > g.objects {
+        lines.push(format!(
+            "  bytes   : {} raw -> {} compressed{ratio}; {} stored in S3 ({} object(s), re-drained copies included)",
+            format_bytes(g.raw_bytes),
+            format_bytes(g.counted_compressed_bytes),
+            format_bytes(g.compressed_bytes),
+            g.stored_objects
+        ));
+    } else {
+        lines.push(format!(
+            "  bytes   : {} raw -> {} compressed{ratio}",
+            format_bytes(g.raw_bytes),
+            format_bytes(g.compressed_bytes)
+        ));
+    }
     if g.overlapping_windows > 0 {
         lines.push(format!(
             "  overlap : {} window(s) re-drain time already covered ({:.1} h); \
-             {} duplicate object(s) ({} known raw) counted once, still stored and priced on the S3 side",
+             {} probable duplicate object(s) ({} known raw) excluded by time range, \
+             still stored and priced on the S3 side",
             g.overlapping_windows,
             g.overlap_ms as f64 / 3_600_000.0,
             g.duplicate_objects,
@@ -336,11 +346,14 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
             ));
         }
     }
-    let floor = if g.objects_missing_raw > 0 || g.unresolved_overlap_objects > 0 {
-        " [lower bound]"
-    } else {
-        ""
-    };
+    // Any overlap exclusion is by time range, not content: lower bound.
+    let floor =
+        if g.objects_missing_raw > 0 || g.unresolved_overlap_objects > 0 || g.duplicate_objects > 0
+        {
+            " [lower bound]"
+        } else {
+            ""
+        };
     lines.push(format!(
         "  est. monthly storage: CloudWatch ${:.4} (gzip-billed, ~4x assumed) -> S3 ${:.4} (saves ${:.4}/month){floor}",
         g.cw_monthly_usd, g.s3_monthly_usd, g.est_monthly_savings_usd
@@ -717,7 +730,9 @@ mod tests {
         );
         let text = group_lines(&r).join("\n");
         assert!(text.contains("2 window(s) re-drain"), "{text}");
-        assert!(!text.contains("lower bound"), "{text}");
+        assert!(text.contains("[lower bound]"), "{text}");
+        assert!(text.contains("stored in S3 (4 object(s)"), "{text}");
+        assert_eq!(r.counted_compressed_bytes, 2 * g);
     }
 
     #[test]

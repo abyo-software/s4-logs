@@ -55,6 +55,35 @@ impl RetentionPlan {
     }
 }
 
+/// Every window that overlaps at least one other window of the list
+/// (sort + sweep: a chain of overlapping windows is one cluster, and every
+/// member of a cluster of two or more overlaps some other member).
+fn overlapping_windows(mut ws: Vec<Window>) -> Vec<Window> {
+    ws.sort_unstable();
+    ws.dedup();
+    let mut out = Vec::new();
+    let mut cluster: Vec<Window> = Vec::new();
+    let mut max_end = i64::MIN;
+    for w in ws {
+        if !cluster.is_empty() && w.start_ms >= max_end {
+            if cluster.len() > 1 {
+                out.append(&mut cluster);
+            }
+            cluster.clear();
+        }
+        max_end = if cluster.is_empty() {
+            w.end_ms
+        } else {
+            max_end.max(w.end_ms)
+        };
+        cluster.push(w);
+    }
+    if cluster.len() > 1 {
+        out.append(&mut cluster);
+    }
+    out
+}
+
 /// Compute coverage without touching CloudWatch (report-only path).
 pub async fn plan_retention(
     manifests: &dyn ManifestStore,
@@ -82,8 +111,31 @@ pub async fn plan_retention(
     // otherwise green-light deletion of un-archived data. GET and validate
     // every required window's manifest; anything that does not decode into a
     // matching, complete manifest is treated as missing (fail-closed).
+    // Manifests whose windows overlap a manifest of a different extent are
+    // suspect: a re-drain on another `--window` grid could have overwritten
+    // the other window's data objects (objects are named by window start
+    // only), so such a manifest may claim data that is gone. Any required
+    // window touching one is treated as not covered (fail-closed).
+    let existing: Vec<Window> = manifests
+        .list(&s4logs_core::layout::manifest_group_prefix(
+            key_prefix,
+            &req.account,
+            &req.log_group,
+        ))
+        .await?
+        .iter()
+        .filter_map(|k| crate::manifest::parse_manifest_key_window(k))
+        .collect();
+    let conflicted = overlapping_windows(existing);
     let mut missing_windows: Vec<Window> = Vec::new();
     for w in &required_windows {
+        if conflicted
+            .iter()
+            .any(|c| c.start_ms < w.end_ms && w.start_ms < c.end_ms)
+        {
+            missing_windows.push(*w);
+            continue;
+        }
         let key = manifest_key(
             key_prefix,
             &req.account,
@@ -241,6 +293,33 @@ mod tests {
             cw.retention_calls.lock().unwrap().is_empty(),
             "fail-closed: must not call AWS"
         );
+    }
+
+    #[tokio::test]
+    async fn cross_grid_manifests_fail_the_gate() {
+        // Codex B10 R2 Critical: an archive where a 1h re-drain overwrote the
+        // objects of a 24h window still has every hourly manifest, and the
+        // daily manifest claims data that is gone. Any window overlapping a
+        // manifest of a different extent is treated as not covered.
+        let store = MemoryManifestStore::new();
+        let cw = MockCw::default();
+        let r = req(7, DAY0 + 10 * DAY_MS);
+        let required = windows_covering(DAY0, DAY0 + 3 * DAY_MS, HOUR_MS).unwrap();
+        seed(&store, &required).await;
+        seed(
+            &store,
+            &[Window {
+                start_ms: DAY0,
+                end_ms: DAY0 + DAY_MS,
+            }],
+        )
+        .await;
+        let plan = enforce_retention(&cw, &store, PREFIX, &r, true)
+            .await
+            .unwrap();
+        assert!(!plan.allowed());
+        assert_eq!(plan.missing_windows.len(), 24, "the first day is suspect");
+        assert!(cw.retention_calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

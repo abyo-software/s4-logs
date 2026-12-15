@@ -309,8 +309,11 @@ impl ReconcileJob {
     pub async fn run(&self) -> Result<ReconcileReport, ReconcileError> {
         let opts = self.drain.options();
         let (from, to) = self.drain.resolve_range().await?;
-        let shards = self.drain.compute_shards().await?;
         let wins = windows(from, to, opts.window_ms).map_err(DrainError::from)?;
+        // Missing windows are drained through `process_window`: the same
+        // cross-grid overwrite guard as `DrainJob::run` applies.
+        self.drain.refuse_overlapping_grid(&wins).await?;
+        let shards = self.drain.compute_shards().await?;
         let mut report = ReconcileReport {
             log_group: opts.log_group.clone(),
             dry_run: opts.dry_run,
@@ -680,6 +683,23 @@ mod tests {
         start_ms: DAY0,
         end_ms: DAY0 + HOUR_MS,
     };
+
+    #[tokio::test]
+    async fn reconcile_on_a_different_window_grid_is_refused() {
+        // Codex B10 R2 Critical: reconcile drains missing windows through the
+        // same path, so `--reconcile --window 1h` over a day drained as one
+        // 24h window overwrote the daily object.
+        let fx = Fixture::new();
+        let mut day = opts();
+        day.window_ms = crate::window::DAY_MS;
+        day.to_ms = Some(DAY0 + crate::window::DAY_MS);
+        fx.drain(base_events(), day).await;
+        let keys_before = fx.sink.keys();
+        let job = fx.reconcile_job(base_events(), opts());
+        let err = job.run().await.unwrap_err();
+        assert!(format!("{err}").contains("overlaps"), "{err}");
+        assert_eq!(fx.sink.keys(), keys_before);
+    }
 
     #[tokio::test]
     async fn late_events_are_appended_and_manifest_updated() {

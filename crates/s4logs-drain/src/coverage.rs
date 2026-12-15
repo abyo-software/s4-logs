@@ -17,15 +17,20 @@
 //!   counted whole. Otherwise each of its objects is classified by the time
 //!   range it records (`min_ts..=max_ts`):
 //!   - entirely outside the claimed time: counted;
-//!   - entirely inside it, and an already-counted object covers part of the
-//!     same time: a **duplicate**, excluded;
+//!   - entirely inside it, and an already-counted object's time range covers
+//!     part of the same time: a **probable duplicate**, excluded. This is a
+//!     time-range match, not content evidence (a daily object spanning
+//!     00:00-23:59 "covers" noon even if it holds no noon event), so any
+//!     exclusion marks the totals as a lower bound;
 //!   - entirely inside it, but no counted object covers that time (the earlier
 //!     drain found nothing there, e.g. the events arrived later): counted;
 //!   - partly inside: **unresolved**. The manifest does not say how the
 //!     object's bytes split across the boundary, so the object is excluded
 //!     and reported rather than prorated.
 //! - **Storage** ([`Dedup::stored`]) is every distinct data object any
-//!   manifest references: duplicates still occupy S3 and are billed.
+//!   manifest references: duplicates still occupy S3 and are billed. A key
+//!   referenced by two manifests takes the metadata of the later one
+//!   (`completed_at_ms`), which is the one that wrote the object last.
 //!
 //! The manifests record per-object time ranges only (no per-stream ranges or
 //! event ids), so duplicates are detected at object granularity, by time.
@@ -140,15 +145,27 @@ pub fn dedupe<'a>(manifests: &[&'a Manifest]) -> Dedup<'a> {
         ),
         ..Dedup::default()
     };
-    let mut seen_keys = std::collections::BTreeSet::new();
+    // data_key -> (index in out.stored, completed_at of the manifest that
+    // supplied it). A key two manifests reference was overwritten by the later
+    // writer, so its metadata wins.
+    let mut seen_keys: std::collections::BTreeMap<&str, (usize, i64)> =
+        std::collections::BTreeMap::new();
     let mut claimed: Vec<(i64, i64)> = Vec::new();
     let mut counted_time: Vec<(i64, i64)> = Vec::new();
     let mut overlaps: Vec<(i64, i64)> = Vec::new();
     for m in order {
         let (ws, we) = (m.window_start_ms, m.window_end_ms);
         for o in &m.objects {
-            if seen_keys.insert(o.data_key.as_str()) {
-                out.stored.push(o);
+            match seen_keys.get_mut(o.data_key.as_str()) {
+                None => {
+                    seen_keys.insert(o.data_key.as_str(), (out.stored.len(), m.completed_at_ms));
+                    out.stored.push(o);
+                }
+                Some((idx, at)) if m.completed_at_ms > *at => {
+                    out.stored[*idx] = o;
+                    *at = m.completed_at_ms;
+                }
+                Some(_) => {}
             }
         }
         let overlap = intersection_ms(&claimed, ws, we);

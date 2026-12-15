@@ -24,21 +24,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Now coverage is the union of the windows and gaps are holes in the union.
   Overlapping manifests are deduplicated from the per-object time ranges the
   manifests record: an object entirely inside time that an earlier (larger)
-  window already counted, where counted objects cover that time, is excluded
-  from the CloudWatch side as a duplicate (if the earlier window archived
-  nothing there, the object is counted); an object that straddles the edge
-  of the overlap cannot be split, so it is excluded and reported, and the
-  savings line is marked `[lower bound]`. The S3 side now prices every
+  window already counted, where counted objects' time ranges cover that
+  time, is excluded from the CloudWatch side as a probable duplicate (if the
+  earlier window archived nothing there, the object is counted); an object
+  that straddles the edge of the overlap cannot be split, so it is excluded
+  and reported. Both are time-range judgements, not content comparisons
+  (manifests carry no event ids), so any exclusion marks the savings line
+  `[lower bound]`. The S3 side now prices every
   distinct stored object, duplicates included, because they are still
-  billed; `compressed_bytes` is stored bytes and the compression ratio is
-  computed over the counted objects. Manifests carry no event ids, so events
+  billed (a key two manifests reference is priced from the later one, which
+  wrote it last); `compressed_bytes` is stored bytes, and
+  `counted_compressed_bytes` (the compression-ratio denominator) is shown
+  next to it when they differ. Manifests carry no event ids, so events
   that only one of two overlapping drains saw (late arrivals) can be left
   out of the CloudWatch side; excluded data only ever lowers the savings
   estimate. New JSON fields per group and in the total:
   `overlapping_windows`, `overlap_ms` (time covered more than once),
   `duplicate_objects`, `duplicate_raw_bytes`, `unresolved_overlap_objects`,
   `unresolved_overlap_raw_bytes`, `unresolved_overlap_compressed_bytes`,
-  `stored_objects`. `objects` and `records` count each drained span once.
+  `stored_objects`, `counted_compressed_bytes`. `objects` and `records`
+  count each drained span once.
   Library: `s4logs_drain::coverage` (`dedupe`, `union`).
 - **`drain` with a different `--window` over an already-drained range
   overwrote archived data.** Affected: every release (0.1.0 through 1.3.0).
@@ -48,15 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   daily manifest kept listing them: the rest of that day's archived events
   were lost from S3, `grep` / `restore` no longer returned them, and the
   retention gate still counted the day as covered (so CloudWatch retention
-  could delete the only remaining copy). A drain (including `--follow`) now
-  lists the group's manifests first and refuses, before any CloudWatch read
-  or S3 write, to drain a window that overlaps an existing manifest's window
-  without matching it exactly; re-run with the `--window` the range was
-  drained with. Archives that already have overlapping manifests are not
-  repaired by this release: `s4logs report` shows them (`overlapping_windows`),
-  and their data objects may already have been overwritten. `grep` and
-  `restore` read every data object under the group and do not deduplicate
-  overlapping drains.
+  could delete the only remaining copy). Now:
+  - a drain or reconcile (including `--follow`) lists the group's manifests
+    first and refuses, before any event read or S3 write, to drain a window
+    that overlaps an existing manifest's window without matching it exactly;
+    re-run with the `--window` the range was drained with;
+  - the retention gate treats every window that touches a manifest
+    overlapping another manifest of a different extent as not covered, so
+    an archive damaged this way can no longer approve CloudWatch retention.
+  Not fixed: archives that already have overlapping manifests are not
+  repaired (`s4logs report` shows them as `overlapping_windows`; their data
+  objects may already have been overwritten). The guard is LIST-then-write,
+  so two drains of the same group with different `--window` started at the
+  same moment can still race. `grep` and `restore` read every data object
+  under the group and do not deduplicate overlapping drains.
 
 ## [1.3.0] - 2026-12-10
 
