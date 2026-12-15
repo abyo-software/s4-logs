@@ -203,6 +203,11 @@ action = "cloudwatch"
   batch を作る (上限メモリ一定)。
 - 新コマンド `s4logs report --log-group X|--all`: manifest を集計し、退避済み
   records / raw / compressed / 推定月額削減 / window coverage を表示。
+  window が重なる manifest (別 `--window` での再 drain) は二重計上しない:
+  coverage は window の和集合、gap は和集合の穴。重なり部分は object の
+  `min_ts..=max_ts` で判定し、既計上区間に完全に入る object は重複として除外、
+  境界をまたぐ object は按分せず除外して "[lower bound]" と報告
+  (`s4logs_drain::coverage`, 2026-12 B10 修正)。
 
 ### 11.4 drain マルチ loggroup
 

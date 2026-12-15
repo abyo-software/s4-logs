@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use s4logs_core::store::ObjectStore;
 use s4logs_drain::{
     CW_ASSUMED_GZIP_RATIO, CW_STORAGE_USD_PER_GIB_MONTH, GroupSelector, Manifest, ManifestStore,
-    ObjectStoreManifestStore, S3_STORAGE_USD_PER_GIB_MONTH, manifest_account_prefix,
+    ObjectStoreManifestStore, S3_STORAGE_USD_PER_GIB_MONTH, dedupe, manifest_account_prefix,
     parse_manifest_key_log_group,
 };
 use serde::Serialize;
@@ -52,6 +52,9 @@ pub struct GroupReport {
     pub log_group: String,
     /// Windows drained (manifest count, empty windows included).
     pub windows: u64,
+    /// Objects / records / bytes below count each drained span once: when
+    /// windows overlap (a range re-drained with a different `--window`), the
+    /// duplicate objects are excluded (see `s4logs_drain::coverage`).
     pub objects: u64,
     pub records: u64,
     /// Sum of the known per-object uncompressed sizes.
@@ -78,6 +81,18 @@ pub struct GroupReport {
     pub coverage_to_ms: Option<i64>,
     /// Contiguous missing regions between covered windows.
     pub coverage_gaps: u64,
+    /// Manifests whose window overlaps a window counted before it.
+    pub overlapping_windows: u64,
+    /// Time covered by more than one manifest window, ms.
+    pub overlap_ms: u64,
+    /// Objects excluded as duplicates of already-counted spans.
+    pub duplicate_objects: u64,
+    pub duplicate_raw_bytes: u64,
+    /// Objects excluded because they straddle the edge of an overlap, so their
+    /// duplicated share is unknown. Non-zero makes the totals a lower bound.
+    pub unresolved_overlap_objects: u64,
+    pub unresolved_overlap_raw_bytes: u64,
+    pub unresolved_overlap_compressed_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,36 +127,47 @@ fn aggregate_group(log_group: String, manifests: &[Manifest]) -> GroupReport {
         coverage_from_ms: None,
         coverage_to_ms: None,
         coverage_gaps: 0,
+        overlapping_windows: 0,
+        overlap_ms: 0,
+        duplicate_objects: 0,
+        duplicate_raw_bytes: 0,
+        unresolved_overlap_objects: 0,
+        unresolved_overlap_raw_bytes: 0,
+        unresolved_overlap_compressed_bytes: 0,
     };
-    let mut windows: Vec<(i64, i64)> = Vec::with_capacity(manifests.len());
-    for m in manifests {
-        windows.push((m.window_start_ms, m.window_end_ms));
-        g.records += m.record_count;
-        for o in &m.objects {
-            g.objects += 1;
-            g.compressed_bytes += o.body_len;
-            // An absent class bills at Standard, and is folded into the
-            // STANDARD bucket so the breakdown still sums to the total.
-            let class = o.storage_class.as_deref().unwrap_or("STANDARD");
-            *g.bytes_by_class.entry(class.to_owned()).or_default() += o.body_len;
-            if o.storage_class.is_none() {
-                g.objects_assumed_standard += 1;
-            }
-            match o.raw_bytes {
-                Some(raw) => g.raw_bytes += raw,
-                None => g.objects_missing_raw += 1,
-            }
+    let refs: Vec<&Manifest> = manifests.iter().collect();
+    let d = dedupe(&refs);
+    for o in &d.counted {
+        g.objects += 1;
+        g.records += o.record_count;
+        g.compressed_bytes += o.body_len;
+        // An absent class bills at Standard, and is folded into the
+        // STANDARD bucket so the breakdown still sums to the total.
+        let class = o.storage_class.as_deref().unwrap_or("STANDARD");
+        *g.bytes_by_class.entry(class.to_owned()).or_default() += o.body_len;
+        if o.storage_class.is_none() {
+            g.objects_assumed_standard += 1;
+        }
+        match o.raw_bytes {
+            Some(raw) => g.raw_bytes += raw,
+            None => g.objects_missing_raw += 1,
         }
     }
-    windows.sort_unstable();
-    if let (Some(first), Some(last)) = (windows.first(), windows.last()) {
-        g.coverage_from_ms = Some(first.0);
-        g.coverage_to_ms = Some(last.1);
-    }
-    g.coverage_gaps = windows
-        .windows(2)
-        .filter(|pair| pair[1].0 > pair[0].1)
-        .count() as u64;
+    // Coverage is the union of the windows; gaps are holes in the union.
+    g.coverage_from_ms = d.coverage_from_ms();
+    g.coverage_to_ms = d.coverage_to_ms();
+    g.coverage_gaps = d.gaps();
+    g.overlapping_windows = d.overlapping_windows;
+    g.overlap_ms = d.overlap_ms;
+    g.duplicate_objects = d.duplicate_objects.len() as u64;
+    g.duplicate_raw_bytes = d.duplicate_objects.iter().filter_map(|o| o.raw_bytes).sum();
+    g.unresolved_overlap_objects = d.unresolved_objects.len() as u64;
+    g.unresolved_overlap_raw_bytes = d
+        .unresolved_objects
+        .iter()
+        .filter_map(|o| o.raw_bytes)
+        .sum();
+    g.unresolved_overlap_compressed_bytes = d.unresolved_objects.iter().map(|o| o.body_len).sum();
     finish_pricing(&mut g);
     g
 }
@@ -185,6 +211,13 @@ fn build_summary(scope: String, by_group: BTreeMap<String, Vec<Manifest>>) -> Re
         coverage_from_ms: None,
         coverage_to_ms: None,
         coverage_gaps: 0,
+        overlapping_windows: 0,
+        overlap_ms: 0,
+        duplicate_objects: 0,
+        duplicate_raw_bytes: 0,
+        unresolved_overlap_objects: 0,
+        unresolved_overlap_raw_bytes: 0,
+        unresolved_overlap_compressed_bytes: 0,
     };
     for g in &groups {
         total.windows += g.windows;
@@ -198,6 +231,13 @@ fn build_summary(scope: String, by_group: BTreeMap<String, Vec<Manifest>>) -> Re
             *total.bytes_by_class.entry(class.clone()).or_default() += bytes;
         }
         total.coverage_gaps += g.coverage_gaps;
+        total.overlapping_windows += g.overlapping_windows;
+        total.overlap_ms += g.overlap_ms;
+        total.duplicate_objects += g.duplicate_objects;
+        total.duplicate_raw_bytes += g.duplicate_raw_bytes;
+        total.unresolved_overlap_objects += g.unresolved_overlap_objects;
+        total.unresolved_overlap_raw_bytes += g.unresolved_overlap_raw_bytes;
+        total.unresolved_overlap_compressed_bytes += g.unresolved_overlap_compressed_bytes;
     }
     finish_pricing(&mut total);
     ReportSummary {
@@ -257,7 +297,25 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
         format_bytes(g.raw_bytes),
         format_bytes(g.compressed_bytes)
     ));
-    let floor = if g.objects_missing_raw > 0 {
+    if g.overlapping_windows > 0 {
+        lines.push(format!(
+            "  overlap : {} window(s) re-drain time already covered ({:.1} h); \
+             {} duplicate object(s) ({} raw) counted once",
+            g.overlapping_windows,
+            g.overlap_ms as f64 / 3_600_000.0,
+            g.duplicate_objects,
+            format_bytes(g.duplicate_raw_bytes)
+        ));
+        if g.unresolved_overlap_objects > 0 {
+            lines.push(format!(
+                "            {} object(s) ({} raw) straddle an overlap edge and are excluded \
+                 [totals are a lower bound]",
+                g.unresolved_overlap_objects,
+                format_bytes(g.unresolved_overlap_raw_bytes)
+            ));
+        }
+    }
+    let floor = if g.objects_missing_raw > 0 || g.unresolved_overlap_objects > 0 {
         " [lower bound]"
     } else {
         ""
@@ -570,6 +628,115 @@ mod tests {
         assert!(text.contains("no manifests found"), "{text}");
         assert_eq!(s.total.windows, 0);
         assert_eq!(s.total.est_monthly_savings_usd, 0.0);
+    }
+
+    fn obj_at(min_ts: i64, max_ts: i64, raw: u64) -> ManifestObject {
+        ManifestObject {
+            min_ts,
+            max_ts,
+            ..obj(raw / 10, Some(raw), 1)
+        }
+    }
+
+    #[test]
+    fn overlapping_redrain_is_not_double_counted() {
+        // B10: hourly drains, then a 24h re-drain of the same events. The
+        // CloudWatch raw side is 20 GiB, not 40.
+        let g = 1u64 << 30;
+        let manifests = vec![
+            manifest(
+                "/g",
+                DAY0,
+                DAY0 + HOUR,
+                vec![obj_at(DAY0, DAY0 + HOUR - 1, 10 * g)],
+            ),
+            manifest(
+                "/g",
+                DAY0 + HOUR,
+                DAY0 + 2 * HOUR,
+                vec![obj_at(DAY0 + HOUR, DAY0 + 2 * HOUR - 1, 10 * g)],
+            ),
+            manifest(
+                "/g",
+                DAY0,
+                DAY0 + 24 * HOUR,
+                vec![
+                    obj_at(DAY0, DAY0 + HOUR - 1, 10 * g),
+                    obj_at(DAY0 + HOUR, DAY0 + 2 * HOUR - 1, 10 * g),
+                ],
+            ),
+        ];
+        let r = aggregate_group("/g".into(), &manifests);
+        assert_eq!(r.raw_bytes, 20 * g);
+        assert_eq!(r.objects, 2);
+        assert_eq!(r.records, 2);
+        assert_eq!(r.coverage_to_ms, Some(DAY0 + 24 * HOUR));
+        assert_eq!(r.coverage_gaps, 0);
+        assert_eq!(r.windows, 3);
+        assert_eq!(r.overlapping_windows, 2);
+        assert_eq!(r.overlap_ms, 2 * HOUR as u64);
+        assert_eq!(r.duplicate_objects, 2);
+        assert_eq!(r.duplicate_raw_bytes, 20 * g);
+        assert_eq!(r.unresolved_overlap_objects, 0);
+        // 20 GiB raw / 4 * $0.03 = $0.15 CW vs 2 GiB at $0.023 = $0.046.
+        assert!((r.est_monthly_savings_usd - (0.15 - 0.046)).abs() < 1e-9);
+        let text = group_lines(&r).join("\n");
+        assert!(text.contains("2 window(s) re-drain"), "{text}");
+        assert!(!text.contains("lower bound"), "{text}");
+    }
+
+    #[test]
+    fn unresolvable_overlap_is_excluded_and_flagged() {
+        // [0,3h) then [2h,5h) whose single object spans 2h..5h: it holds both
+        // re-drained and new data and cannot be split, so it is excluded and the
+        // report says the totals are a lower bound.
+        let manifests = vec![
+            manifest(
+                "/g",
+                DAY0,
+                DAY0 + 3 * HOUR,
+                vec![obj_at(DAY0, DAY0 + 3 * HOUR - 1, 300)],
+            ),
+            manifest(
+                "/g",
+                DAY0 + 2 * HOUR,
+                DAY0 + 5 * HOUR,
+                vec![obj_at(DAY0 + 2 * HOUR, DAY0 + 5 * HOUR - 1, 300)],
+            ),
+        ];
+        let r = aggregate_group("/g".into(), &manifests);
+        assert_eq!(r.raw_bytes, 300);
+        assert_eq!(r.unresolved_overlap_objects, 1);
+        assert_eq!(r.unresolved_overlap_raw_bytes, 300);
+        assert_eq!(r.coverage_to_ms, Some(DAY0 + 5 * HOUR));
+        let text = group_lines(&r).join("\n");
+        assert!(text.contains("straddle an overlap edge"), "{text}");
+        assert!(text.contains("[lower bound]"), "{text}");
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["unresolved_overlap_raw_bytes"], 300);
+    }
+
+    #[test]
+    fn coverage_end_is_the_union_end() {
+        // [0,5h) + [1h,2h) covers 0..5h, not 0..2h.
+        let manifests = vec![
+            manifest("/g", DAY0, DAY0 + 5 * HOUR, vec![]),
+            manifest("/g", DAY0 + HOUR, DAY0 + 2 * HOUR, vec![]),
+        ];
+        let r = aggregate_group("/g".into(), &manifests);
+        assert_eq!(r.coverage_from_ms, Some(DAY0));
+        assert_eq!(r.coverage_to_ms, Some(DAY0 + 5 * HOUR));
+    }
+
+    #[test]
+    fn gaps_are_counted_on_the_union() {
+        // [0,3h) [1h,2h) [2.5h,3h): no gap (the old neighbour scan said 1).
+        let manifests = vec![
+            manifest("/g", DAY0, DAY0 + 3 * HOUR, vec![]),
+            manifest("/g", DAY0 + HOUR, DAY0 + 2 * HOUR, vec![]),
+            manifest("/g", DAY0 + 5 * HOUR / 2, DAY0 + 3 * HOUR, vec![]),
+        ];
+        assert_eq!(aggregate_group("/g".into(), &manifests).coverage_gaps, 0);
     }
 
     #[test]

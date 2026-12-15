@@ -34,6 +34,7 @@
 //!     cli.apply_retention).await?;
 //! ```
 
+pub mod coverage;
 pub mod cw;
 pub mod discover;
 pub mod follow;
@@ -48,6 +49,7 @@ pub mod window;
 #[cfg(test)]
 pub(crate) mod testutil;
 
+pub use coverage::{Dedup, dedupe, union as coverage_union};
 pub use cw::{AwsCwSource, BackoffConfig, CwError, CwEvent, CwEventPage, CwSource, LogGroupInfo};
 pub use discover::{DiscoverError, GroupSelector, discover_log_groups};
 pub use follow::{FollowJob, FollowOptions, FollowStatus, FollowSummary};

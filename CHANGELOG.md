@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`s4logs report` double-counted re-drained data, and its coverage and
+  gap figures were wrong when windows overlapped.** Affected: every release
+  with `report`, 0.2.0 through 1.3.0. A drain skips a window only when a
+  manifest exists for exactly the same start and end, so re-draining a range
+  with a different `--window` (e.g. hourly drains, then a 24h drain of the
+  same day) leaves manifests whose windows overlap. `report` summed all of
+  them, so records, raw and compressed bytes, the CloudWatch-side cost and
+  the estimated savings counted the overlapping data twice (40 GiB raw
+  reported for 20 GiB of logs in the example above). The coverage end was
+  the end of the last-starting window (`[0,5h)` + `[1h,2h)` reported
+  coverage to 2h instead of 5h), and gaps were counted between neighbouring
+  windows (`[0,3h)`, `[1h,2h)`, `[2.5h,3h)` reported 1 gap instead of 0).
+  Now coverage is the union of the windows and gaps are holes in the union.
+  Overlapping manifests are deduplicated from the per-object time ranges the
+  manifests record: an object entirely inside time an earlier (larger)
+  window already counted is excluded as a duplicate; an object that
+  straddles the edge of the overlap cannot be split, so it is excluded and
+  reported, and the savings line is marked `[lower bound]`. New JSON fields
+  per group and in the total: `overlapping_windows`, `overlap_ms`,
+  `duplicate_objects`, `duplicate_raw_bytes`, `unresolved_overlap_objects`,
+  `unresolved_overlap_raw_bytes`, `unresolved_overlap_compressed_bytes`.
+  `objects` and `records` now count each drained span once. Library:
+  `s4logs_drain::coverage` (`dedupe`, `union`).
+
 ## [1.3.0] - 2026-12-10
 
 ### Security
