@@ -32,8 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (manifests carry no event ids), so any exclusion marks the savings line
   `[lower bound]`. The S3 side now prices every
   distinct stored object, duplicates included, because they are still
-  billed (a key two manifests reference is priced from the later one, which
-  wrote it last); `compressed_bytes` is stored bytes, and
+  billed, and a key rewritten by a cross-grid re-drain is priced once per
+  object version a manifest records (`data_key`, `crc32c`, `body_len`): a
+  versioned bucket keeps and bills every version; on an unversioned bucket
+  this overstates the S3 side, which only lowers the savings estimate). An
+  object inside already-counted time is a probable duplicate only when the
+  counted objects' time ranges span all of it, and unresolved when they
+  cover part of it. `compressed_bytes` is stored bytes, and
   `counted_compressed_bytes` (the compression-ratio denominator) is shown
   next to it when they differ. Manifests carry no event ids, so events
   that only one of two overlapping drains saw (late arrivals) can be left

@@ -175,14 +175,22 @@ fn aggregate_group(log_group: String, manifests: &[Manifest]) -> GroupReport {
     g.overlapping_windows = d.overlapping_windows;
     g.overlap_ms = d.overlap_ms;
     g.duplicate_objects = d.duplicate_objects.len() as u64;
-    g.duplicate_raw_bytes = d.duplicate_objects.iter().filter_map(|o| o.raw_bytes).sum();
+    g.duplicate_raw_bytes = d
+        .duplicate_objects
+        .iter()
+        .filter_map(|o| o.raw_bytes)
+        .fold(0, u64::saturating_add);
     g.unresolved_overlap_objects = d.unresolved_objects.len() as u64;
     g.unresolved_overlap_raw_bytes = d
         .unresolved_objects
         .iter()
         .filter_map(|o| o.raw_bytes)
-        .sum();
-    g.unresolved_overlap_compressed_bytes = d.unresolved_objects.iter().map(|o| o.body_len).sum();
+        .fold(0, u64::saturating_add);
+    g.unresolved_overlap_compressed_bytes = d
+        .unresolved_objects
+        .iter()
+        .map(|o| o.body_len)
+        .fold(0, u64::saturating_add);
     finish_pricing(&mut g);
     g
 }
@@ -238,26 +246,43 @@ fn build_summary(scope: String, by_group: BTreeMap<String, Vec<Manifest>>) -> Re
         counted_compressed_bytes: 0,
     };
     for g in &groups {
-        total.windows += g.windows;
-        total.objects += g.objects;
+        total.windows = total.windows.saturating_add(g.windows);
+        total.objects = total.objects.saturating_add(g.objects);
         total.records = total.records.saturating_add(g.records);
         total.raw_bytes = total.raw_bytes.saturating_add(g.raw_bytes);
-        total.objects_missing_raw += g.objects_missing_raw;
+        total.objects_missing_raw = total
+            .objects_missing_raw
+            .saturating_add(g.objects_missing_raw);
         total.compressed_bytes = total.compressed_bytes.saturating_add(g.compressed_bytes);
-        total.objects_assumed_standard += g.objects_assumed_standard;
+        total.objects_assumed_standard = total
+            .objects_assumed_standard
+            .saturating_add(g.objects_assumed_standard);
         for (class, bytes) in &g.bytes_by_class {
-            *total.bytes_by_class.entry(class.clone()).or_default() += bytes;
+            let t = total.bytes_by_class.entry(class.clone()).or_default();
+            *t = t.saturating_add(*bytes);
         }
-        total.coverage_gaps += g.coverage_gaps;
-        total.overlapping_windows += g.overlapping_windows;
-        total.overlap_ms += g.overlap_ms;
-        total.duplicate_objects += g.duplicate_objects;
-        total.duplicate_raw_bytes += g.duplicate_raw_bytes;
-        total.unresolved_overlap_objects += g.unresolved_overlap_objects;
-        total.unresolved_overlap_raw_bytes += g.unresolved_overlap_raw_bytes;
-        total.unresolved_overlap_compressed_bytes += g.unresolved_overlap_compressed_bytes;
-        total.stored_objects += g.stored_objects;
-        total.counted_compressed_bytes += g.counted_compressed_bytes;
+        total.coverage_gaps = total.coverage_gaps.saturating_add(g.coverage_gaps);
+        total.overlapping_windows = total
+            .overlapping_windows
+            .saturating_add(g.overlapping_windows);
+        total.overlap_ms = total.overlap_ms.saturating_add(g.overlap_ms);
+        total.duplicate_objects = total.duplicate_objects.saturating_add(g.duplicate_objects);
+        total.duplicate_raw_bytes = total
+            .duplicate_raw_bytes
+            .saturating_add(g.duplicate_raw_bytes);
+        total.unresolved_overlap_objects = total
+            .unresolved_overlap_objects
+            .saturating_add(g.unresolved_overlap_objects);
+        total.unresolved_overlap_raw_bytes = total
+            .unresolved_overlap_raw_bytes
+            .saturating_add(g.unresolved_overlap_raw_bytes);
+        total.unresolved_overlap_compressed_bytes = total
+            .unresolved_overlap_compressed_bytes
+            .saturating_add(g.unresolved_overlap_compressed_bytes);
+        total.stored_objects = total.stored_objects.saturating_add(g.stored_objects);
+        total.counted_compressed_bytes = total
+            .counted_compressed_bytes
+            .saturating_add(g.counted_compressed_bytes);
     }
     finish_pricing(&mut total);
     ReportSummary {
@@ -312,9 +337,9 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
         ),
         None => String::new(),
     };
-    if g.stored_objects > g.objects {
+    if g.compressed_bytes != g.counted_compressed_bytes {
         lines.push(format!(
-            "  bytes   : {} raw -> {} compressed{ratio}; {} stored in S3 ({} object(s), re-drained copies included)",
+            "  bytes   : {} raw -> {} compressed{ratio}; {} stored in S3 ({} object version(s), re-drained copies included)",
             format_bytes(g.raw_bytes),
             format_bytes(g.counted_compressed_bytes),
             format_bytes(g.compressed_bytes),
@@ -330,8 +355,8 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
     if g.overlapping_windows > 0 {
         lines.push(format!(
             "  overlap : {} window(s) re-drain time already covered ({:.1} h); \
-             {} probable duplicate object(s) ({} known raw) excluded by time range, \
-             still stored and priced on the S3 side",
+             {} probable duplicate manifest reference(s) ({} known raw) excluded by time \
+             range; the S3 side prices each recorded object version once",
             g.overlapping_windows,
             g.overlap_ms as f64 / 3_600_000.0,
             g.duplicate_objects,
@@ -731,7 +756,7 @@ mod tests {
         let text = group_lines(&r).join("\n");
         assert!(text.contains("2 window(s) re-drain"), "{text}");
         assert!(text.contains("[lower bound]"), "{text}");
-        assert!(text.contains("stored in S3 (4 object(s)"), "{text}");
+        assert!(text.contains("stored in S3 (4 object version(s)"), "{text}");
         assert_eq!(r.counted_compressed_bytes, 2 * g);
     }
 

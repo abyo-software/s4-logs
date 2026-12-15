@@ -17,20 +17,24 @@
 //!   counted whole. Otherwise each of its objects is classified by the time
 //!   range it records (`min_ts..=max_ts`):
 //!   - entirely outside the claimed time: counted;
-//!   - entirely inside it, and an already-counted object's time range covers
-//!     part of the same time: a **probable duplicate**, excluded. This is a
-//!     time-range match, not content evidence (a daily object spanning
-//!     00:00-23:59 "covers" noon even if it holds no noon event), so any
-//!     exclusion marks the totals as a lower bound;
-//!   - entirely inside it, but no counted object covers that time (the earlier
-//!     drain found nothing there, e.g. the events arrived later): counted;
+//!   - entirely inside it, and already-counted objects' time ranges span all
+//!     of its time: a **probable duplicate**, excluded. This is a time-range
+//!     match, not content evidence (a daily object spanning 00:00-23:59
+//!     "covers" noon even if it holds no noon event), so any exclusion marks
+//!     the totals as a lower bound;
+//!   - entirely inside it, but no counted object covers any of its time (the
+//!     earlier drain found nothing there, e.g. the events arrived later):
+//!     counted;
+//!   - entirely inside it, and counted objects cover only part of its time:
+//!     unresolved (below);
 //!   - partly inside: **unresolved**. The manifest does not say how the
 //!     object's bytes split across the boundary, so the object is excluded
 //!     and reported rather than prorated.
-//! - **Storage** ([`Dedup::stored`]) is every distinct data object any
-//!   manifest references: duplicates still occupy S3 and are billed. A key
-//!   referenced by two manifests takes the metadata of the later one
-//!   (`completed_at_ms`), which is the one that wrote the object last.
+//! - **Storage** ([`Dedup::stored`]) is every distinct object version any
+//!   manifest records (`data_key`, `crc32c`, `body_len`): duplicates still
+//!   occupy S3 and are billed, and a key rewritten by a cross-grid re-drain is
+//!   priced once per version (a versioned bucket keeps them all; on an
+//!   unversioned bucket this overstates the S3 side).
 //!
 //! The manifests record per-object time ranges only (no per-stream ranges or
 //! event ids), so duplicates are detected at object granularity, by time.
@@ -47,7 +51,8 @@ use crate::manifest::{Manifest, ManifestObject};
 pub struct Dedup<'a> {
     /// Objects to count, each once.
     pub counted: Vec<&'a ManifestObject>,
-    /// Every distinct data object (by `data_key`) any manifest references.
+    /// Every distinct object version (`data_key`, `crc32c`, `body_len`) any
+    /// manifest records.
     pub stored: Vec<&'a ManifestObject>,
     /// Union of every manifest window, sorted, merged (`[start, end)`).
     pub coverage: Vec<(i64, i64)>,
@@ -145,27 +150,21 @@ pub fn dedupe<'a>(manifests: &[&'a Manifest]) -> Dedup<'a> {
         ),
         ..Dedup::default()
     };
-    // data_key -> (index in out.stored, completed_at of the manifest that
-    // supplied it). A key two manifests reference was overwritten by the later
-    // writer, so its metadata wins.
-    let mut seen_keys: std::collections::BTreeMap<&str, (usize, i64)> =
-        std::collections::BTreeMap::new();
+    // Every distinct (data_key, crc32c, body_len) a manifest records is a
+    // version some drain PUT. A key rewritten by a cross-grid re-drain is
+    // priced for each version: versioned buckets keep and bill them all. On
+    // an unversioned bucket this overstates the S3 side, which can only
+    // understate savings.
+    let mut seen_versions: std::collections::BTreeSet<(&str, u32, u64)> =
+        std::collections::BTreeSet::new();
     let mut claimed: Vec<(i64, i64)> = Vec::new();
     let mut counted_time: Vec<(i64, i64)> = Vec::new();
     let mut overlaps: Vec<(i64, i64)> = Vec::new();
     for m in order {
         let (ws, we) = (m.window_start_ms, m.window_end_ms);
         for o in &m.objects {
-            match seen_keys.get_mut(o.data_key.as_str()) {
-                None => {
-                    seen_keys.insert(o.data_key.as_str(), (out.stored.len(), m.completed_at_ms));
-                    out.stored.push(o);
-                }
-                Some((idx, at)) if m.completed_at_ms > *at => {
-                    out.stored[*idx] = o;
-                    *at = m.completed_at_ms;
-                }
-                Some(_) => {}
+            if seen_versions.insert((o.data_key.as_str(), o.crc32c, o.body_len)) {
+                out.stored.push(o);
             }
         }
         let overlap = intersection_ms(&claimed, ws, we);
@@ -186,12 +185,16 @@ pub fn dedupe<'a>(manifests: &[&'a Manifest]) -> Dedup<'a> {
                     out.counted.push(o);
                     newly.push((s, e));
                 } else if contained(&claimed, s, e) {
-                    if intersection_ms(&counted_time, s, e) > 0 {
-                        out.duplicate_objects.push(o);
-                    } else {
+                    let covered = intersection_ms(&counted_time, s, e);
+                    if covered == 0 {
                         // The claiming drain archived nothing at this time.
                         out.counted.push(o);
                         newly.push((s, e));
+                    } else if covered == e.abs_diff(s) {
+                        // Counted objects' ranges span the whole object.
+                        out.duplicate_objects.push(o);
+                    } else {
+                        out.unresolved_objects.push(o);
                     }
                 } else {
                     out.unresolved_objects.push(o);
@@ -295,6 +298,32 @@ mod tests {
         let d = dedupe(&[&hour, &day]);
         assert_eq!(raw(&d.counted), 9);
         assert!(d.duplicate_objects.is_empty());
+    }
+
+    #[test]
+    fn partly_covered_contained_object_is_unresolved() {
+        // Codex R2 (commercial): counted data at [0,1h) of a [0,10h) window
+        // does not make an object spanning [0.5h,4h) a whole duplicate.
+        let big = m(0, 10 * H, vec![obj(0, H - 1, 10)]);
+        let small = m(0, 5 * H, vec![obj(H / 2, 4 * H, 7)]);
+        let d = dedupe(&[&small, &big]);
+        assert!(d.duplicate_objects.is_empty());
+        assert_eq!(raw(&d.unresolved_objects), 7);
+    }
+
+    #[test]
+    fn rewritten_key_is_priced_per_version() {
+        // Same key PUT twice with different bodies (cross-grid overwrite on a
+        // versioned bucket): both versions are billed.
+        let mut a = obj(0, H - 1, 10);
+        a.data_key = "same".into();
+        let mut b = obj(0, H - 1, 20);
+        b.data_key = "same".into();
+        b.crc32c = 1;
+        let day = m(0, 24 * H, vec![a]);
+        let hour = m(0, H, vec![b]);
+        let d = dedupe(&[&hour, &day]);
+        assert_eq!(d.stored.len(), 2);
     }
 
     #[test]
