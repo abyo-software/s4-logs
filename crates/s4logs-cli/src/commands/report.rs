@@ -56,7 +56,9 @@ pub struct GroupReport {
     /// when windows overlap (a range re-drained with a different `--window`)
     /// the duplicate objects are excluded (see `s4logs_drain::coverage`).
     /// `compressed_bytes`, `bytes_by_class` and the S3 cost are what is
-    /// *stored*: every distinct data object, duplicates included.
+    /// recorded as *stored*: every object PUT a manifest records, duplicates
+    /// included (an upper bound on an unversioned bucket, where a rewritten
+    /// key keeps only its last PUT).
     pub objects: u64,
     pub records: u64,
     /// Sum of the known per-object uncompressed sizes.
@@ -96,7 +98,7 @@ pub struct GroupReport {
     pub unresolved_overlap_objects: u64,
     pub unresolved_overlap_raw_bytes: u64,
     pub unresolved_overlap_compressed_bytes: u64,
-    /// Distinct data objects stored (counted + duplicate + unresolved).
+    /// Object PUTs the manifests record (counted + duplicate + unresolved).
     pub stored_objects: u64,
     /// Compressed bytes of the counted objects only (the compression-ratio
     /// denominator, so the ratio compares like with like).
@@ -340,7 +342,7 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
     };
     if g.compressed_bytes != g.counted_compressed_bytes {
         lines.push(format!(
-            "  bytes   : {} raw -> {} compressed{ratio}; {} stored in S3 ({} recorded PUT(s), re-drained copies included)",
+            "  bytes   : {} raw -> {} compressed{ratio}; {} priced on the S3 side ({} recorded PUT(s), re-drained copies included)",
             format_bytes(g.raw_bytes),
             format_bytes(g.counted_compressed_bytes),
             format_bytes(g.compressed_bytes),
@@ -757,7 +759,7 @@ mod tests {
         let text = group_lines(&r).join("\n");
         assert!(text.contains("2 window(s) re-drain"), "{text}");
         assert!(text.contains("[lower bound]"), "{text}");
-        assert!(text.contains("stored in S3 (4 recorded PUT(s)"), "{text}");
+        assert!(text.contains("priced on the S3 side (4 recorded PUT(s)"), "{text}");
         assert_eq!(r.counted_compressed_bytes, 2 * g);
     }
 

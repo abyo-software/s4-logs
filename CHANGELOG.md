@@ -15,8 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   manifest exists for exactly the same start and end, so re-draining a range
   with a different `--window` (e.g. hourly drains, then a 24h drain of the
   same day) leaves manifests whose windows overlap. `report` summed all of
-  them, so records, raw and compressed bytes, the CloudWatch-side cost and
-  the estimated savings counted the overlapping data twice (40 GiB raw
+  them, so records, raw bytes, the CloudWatch-side cost and the estimated
+  savings counted the overlapping data twice (the S3 side, which really
+  stores both copies, stays priced on every recorded PUT) (40 GiB raw
   reported for 20 GiB of logs in the example above). The coverage end was
   the end of the last-starting window (`[0,5h)` + `[1h,2h)` reported
   coverage to 2h instead of 5h), and gaps were counted between neighbouring
@@ -30,9 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that straddles the edge of the overlap, or that counted objects cover only
   in part, cannot be split, so it is excluded and reported. Both are time-range judgements, not content comparisons
   (manifests carry no event ids), so any exclusion marks the savings line
-  `[lower bound]`. The S3 side now prices every
-  distinct stored object, duplicates included, because they are still
-  billed, and a key rewritten by a cross-grid re-drain is priced once per
+  `[lower bound]`. The S3 side prices every
+  object PUT the manifests record, duplicates included, because they are
+  still billed (on an unversioned bucket a rewritten key's earlier PUT is
+  gone, so this is an upper bound there), and a key rewritten by a cross-grid re-drain is priced once per
   PUT a manifest records (identical bytes included): a versioned bucket
   keeps and bills every version; on an unversioned bucket
   this overstates the S3 side, which only lowers the savings estimate). An
