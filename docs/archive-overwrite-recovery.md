@@ -43,8 +43,8 @@ is the version the report printed for it.
    aws s3api get-object --bucket B --key "K" --version-id "V" restored.obj
    aws s3api put-object --bucket B --key "K" --body restored.obj
    ```
-   (`copy-object` with `?versionId=` works too, but its `--copy-source` must
-   be URL-encoded, and archive keys contain `%`.)
+   This avoids `copy-object`, whose `--copy-source` must be URL-encoded
+   (archive keys contain `%`).
 2. Delete K's two sidecars, `index/…/<name>.jsonl.zst.s4index` and
    `….s4lts`. They describe the newer bytes. `grep` and `restore` fall back
    to reading the whole object, with a warning.
