@@ -35,8 +35,13 @@ never counts as clean. For each affected group it reports:
 
 Until the group is clean, **do not shorten its CloudWatch retention** (no
 `--apply-retention`, no manual change). CloudWatch may hold the only
-remaining copy. The 1.4.0 drain refuses such a group on every `--window`
-(exit 3), so its retention job stops on its own after the upgrade.
+remaining copy. The 1.4.0 drain refuses a group on every `--window` (exit 3)
+while manifests of different window sizes overlap, so its retention job
+stops on its own after the upgrade. **It does not catch every damaged
+group.** If the overwriting run failed before it wrote its manifest, or its
+manifest was removed later, the original manifest looks valid, the drain
+skips it and the retention gate can pass. Run `audit-archive` on every
+group before any retention change.
 
 ## 2. Repair on a versioned bucket
 
@@ -56,19 +61,22 @@ keep using. The other window size is the *discarded* grid. Save the report:
 claims, including objects that are still current. Each claim's `version_id`
 is the object version that holds the bytes that manifest recorded.
 
-1. **Quarantine first, before restoring anything.** For every object in the
-   `manifest_inventory` entries of the discarded grid, including keys the
-   kept grid also claims, copy the version named by `claim.version_id` to
-   `quarantine/<same key>`:
+1. **Quarantine first, before restoring anything.** Use one quarantine
+   prefix per discarded window size, for example `quarantine-1h/`. With
+   three or more window sizes, several grids can claim the same key, and a
+   shared quarantine would keep only the last copy. For every object in the
+   `manifest_inventory` entries of that window size, including keys the kept
+   grid also claims, copy the version named by `claim.version_id` to
+   `quarantine-<size>/<same key>`:
    ```bash
    aws s3api get-object --bucket B --key "K" --version-id "<claim version_id>" q.obj
-   aws s3api put-object --bucket B --key "quarantine/K" --body q.obj
+   aws s3api put-object --bucket B --key "quarantine-1h/K" --body q.obj
    ```
-   Copy the discarded manifests to `quarantine/<same key>` too. Then check
+   Copy that window size's manifests to the same quarantine prefix too. Then check
    that every inventory object exists in the quarantine with the recorded
    ETag (`aws s3api head-object`) before you delete anything. The
    quarantine keeps the archive layout, so
-   `s4logs restore --prefix quarantine/<prefix> …` can read it.
+   `s4logs restore --prefix quarantine-<size>/<prefix> …` can read it.
 2. **Restore the kept grid.** For every kept-grid claim reported as
    `OVERWRITTEN` or `MISSING`, with `recoverable_version_id` `V`:
    ```bash
@@ -87,7 +95,7 @@ is the object version that holds the bytes that manifest recorded.
    the data objects (and sidecars) that only they claim.
 5. **Compare before you drop the quarantine.** Drains run at different
    times can hold events that the kept grid lacks (late arrivals). Compare
-   `s4logs restore` over the range on both prefixes. Events found only in
+   `s4logs restore` over the range on the archive and on each quarantine prefix. Events found only in
    the quarantine must be brought back, either with `drain --reconcile` on
    the kept window while CloudWatch still has them, or by keeping the
    quarantine as their archive.

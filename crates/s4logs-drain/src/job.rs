@@ -578,19 +578,30 @@ impl DrainJob {
     pub(crate) async fn refuse_overlapping_grid(&self, wins: &[Window]) -> Result<(), DrainError> {
         let opts = &self.opts;
         let prefix = manifest_group_prefix(self.sink.key_prefix(), &opts.account, &opts.log_group);
-        let existing: Vec<Window> = self
+        let mut existing: Vec<Window> = self
             .manifests
             .list(&prefix)
             .await?
             .iter()
             .filter_map(|k| parse_manifest_key_window(k))
             .collect();
+        existing.sort_unstable();
+        // Every existing window starts within `max_len` before its end, so
+        // candidates for `w` lie in `[w.start - max_len, w.end)` by start:
+        // O(R log E + matches) instead of R x E.
+        let max_len = existing
+            .iter()
+            .map(|e| e.end_ms.saturating_sub(e.start_ms))
+            .max()
+            .unwrap_or(0);
         let mut first: Option<Window> = None;
         let mut refused_windows = 0usize;
         let mut conflicts: Vec<Window> = Vec::new();
         for w in wins {
+            let lo = existing.partition_point(|e| e.start_ms < w.start_ms.saturating_sub(max_len));
+            let hi = existing.partition_point(|e| e.start_ms < w.end_ms);
             let mut hit = false;
-            for e in existing.iter().filter(|e| {
+            for e in existing[lo..hi.max(lo)].iter().filter(|e| {
                 e.start_ms < w.end_ms
                     && w.start_ms < e.end_ms
                     && (e.start_ms, e.end_ms) != (w.start_ms, w.end_ms)

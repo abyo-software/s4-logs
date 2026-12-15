@@ -426,7 +426,11 @@ pub fn manifest_problems(m: &Manifest, data_prefix: &str) -> Vec<String> {
         let rest = o.data_key.strip_prefix(data_prefix);
         let well_formed = rest.is_some_and(|r| {
             let mut parts = r.split('/');
-            let dt = parts.next().is_some_and(|d| d.starts_with("dt="));
+            let want = format!(
+                "dt={}",
+                s4logs_core::layout::date_from_ts_ms(m.window_start_ms)
+            );
+            let dt = parts.next() == Some(want.as_str());
             let file = parts.next();
             dt && parts.next().is_none()
                 && file.is_some_and(|f| f.ends_with(".jsonl.zst"))
@@ -1314,6 +1318,15 @@ mod tests {
                 .any(|p| p.contains("outside the window"))
         );
         assert!(manifest_problems(&manifest(win, &[(key(D + H, 0), "a")]), PFX_GROUP).is_empty());
+        // Codex R5 High: the date partition must be the window start's date.
+        let wrong_dt = manifest(
+            win,
+            &[(
+                format!("{PFX_GROUP}dt=2024-06-06/{}-000000.jsonl.zst", D + H),
+                "a",
+            )],
+        );
+        assert!(!manifest_problems(&wrong_dt, PFX_GROUP).is_empty());
     }
 
     #[test]

@@ -78,10 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `/ready` stays 503 and `s4logs_follow_groups_refused` counts it.
     Library: `DrainError::OverlappingWindow(OverlapRefusal)`,
     `ReconcileError::overlap_refusal`.
-  - a group whose archive is already damaged this way is refused on
-    **every** grid, including the original one: after upgrading, its
-    regular `drain --apply-retention` job exits 3 and no longer calls
-    `PutRetentionPolicy` until the archive is repaired.
+  - a group whose archive still holds overlapping manifests of different
+    window sizes is refused on **every** grid, including the original one:
+    after upgrading, its regular `drain --apply-retention` job exits 3 and
+    no longer calls `PutRetentionPolicy` until the archive is repaired. A
+    damaged group whose overwriting run left no manifest is not detected
+    this way: run `s4logs audit-archive` before any retention change.
   - new read-only `s4logs audit-archive` (exit 4 on findings) lists
     overlapping manifest windows, the data objects more than one window
     could have written with each manifest's recorded ETag against the

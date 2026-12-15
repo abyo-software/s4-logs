@@ -677,9 +677,10 @@ exports `s4logs_follow_ticks_total{result=}`,
 `s4logs_follow_last_success_unix`,
 `s4logs_drain_refused_total{reason="overlapping_window"}` (one per refused
 drain or reconcile attempt) and `s4logs_follow_groups_refused` (groups
-currently refused; while it is non-zero `/ready` is 503 and the group is
+currently refused; while it is non-zero `/ready` is 503. A refused drain is
 retried after 2, 4, 8 … intervals, at most 1 h apart unless `--interval` is
-longer). A ready-to-import Grafana dashboard ships in
+longer; a refused reconcile sweep is retried at the next due sweep
+(`--reconcile-every`) once its back-off has expired). A ready-to-import Grafana dashboard ships in
 [`contrib/grafana/`](contrib/grafana/).
 
 ## Development
