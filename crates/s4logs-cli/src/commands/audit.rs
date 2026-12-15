@@ -859,25 +859,36 @@ async fn list_versions(
             .send()
             .await
             .with_context(|| format!("ListObjectVersions s3://{bucket}/{prefix}"))?;
+        // Fail closed on incomplete metadata: a missing key, version id or
+        // IsLatest could hide a latest delete marker.
+        let bad = || {
+            anyhow::anyhow!(
+                "ListObjectVersions s3://{bucket}/{prefix}: entry without key, version id or IsLatest"
+            )
+        };
         for v in resp.versions() {
-            if let Some(k) = v.key() {
-                out.entry(k.to_owned()).or_default().push(VersionInfo {
-                    version_id: v.version_id().unwrap_or("null").to_owned(),
-                    etag: norm_etag(v.e_tag().unwrap_or_default()),
-                    is_latest: v.is_latest().unwrap_or(false),
-                    delete_marker: false,
-                });
-            }
+            let (Some(k), Some(vid), Some(latest)) = (v.key(), v.version_id(), v.is_latest())
+            else {
+                return Err(bad());
+            };
+            out.entry(k.to_owned()).or_default().push(VersionInfo {
+                version_id: vid.to_owned(),
+                etag: norm_etag(v.e_tag().unwrap_or_default()),
+                is_latest: latest,
+                delete_marker: false,
+            });
         }
         for d in resp.delete_markers() {
-            if let Some(k) = d.key() {
-                out.entry(k.to_owned()).or_default().push(VersionInfo {
-                    version_id: d.version_id().unwrap_or("null").to_owned(),
-                    etag: String::new(),
-                    is_latest: d.is_latest().unwrap_or(false),
-                    delete_marker: true,
-                });
-            }
+            let (Some(k), Some(vid), Some(latest)) = (d.key(), d.version_id(), d.is_latest())
+            else {
+                return Err(bad());
+            };
+            out.entry(k.to_owned()).or_default().push(VersionInfo {
+                version_id: vid.to_owned(),
+                etag: String::new(),
+                is_latest: latest,
+                delete_marker: true,
+            });
         }
         let truncated = resp.is_truncated() == Some(true);
         key_marker = resp.next_key_marker().map(str::to_owned);

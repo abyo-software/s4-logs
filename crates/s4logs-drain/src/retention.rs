@@ -153,6 +153,17 @@ pub async fn plan_retention(
             missing_windows.push(*w);
         }
     }
+    // Overlapping manifests anywhere in the group block the gate, also when
+    // they are newer than the cutoff: once applied, the policy keeps
+    // expiring events as they age into the damaged range.
+    for c in &conflicted {
+        if !missing_windows
+            .iter()
+            .any(|m| m.start_ms < c.end_ms && c.start_ms < m.end_ms)
+        {
+            missing_windows.push(*c);
+        }
+    }
     Ok(RetentionPlan {
         log_group: req.log_group.clone(),
         retention_days: req.retention_days,
@@ -319,6 +330,37 @@ mod tests {
             .unwrap();
         assert!(!plan.allowed());
         assert_eq!(plan.missing_windows.len(), 24, "the first day is suspect");
+        assert!(cw.retention_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn overlapping_manifests_after_the_cutoff_also_fail_the_gate() {
+        // Codex R12 High: conflicts newer than the cutoff are not required
+        // windows, but an applied policy would expire them later.
+        let store = MemoryManifestStore::new();
+        let cw = MockCw::default();
+        let r = req(7, DAY0 + 10 * DAY_MS);
+        let required = windows_covering(DAY0, DAY0 + 3 * DAY_MS + HOUR_MS, HOUR_MS).unwrap();
+        seed(&store, &required).await;
+        let recent = DAY0 + 8 * DAY_MS;
+        seed(
+            &store,
+            &[
+                Window {
+                    start_ms: recent,
+                    end_ms: recent + HOUR_MS,
+                },
+                Window {
+                    start_ms: recent,
+                    end_ms: recent + DAY_MS,
+                },
+            ],
+        )
+        .await;
+        let plan = enforce_retention(&cw, &store, PREFIX, &r, true)
+            .await
+            .unwrap();
+        assert!(!plan.allowed(), "{plan:?}");
         assert!(cw.retention_calls.lock().unwrap().is_empty());
     }
 

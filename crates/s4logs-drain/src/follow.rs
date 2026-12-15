@@ -488,7 +488,16 @@ impl FollowJob {
         };
         // First tick fixes the sweep baseline: the first sweep fires one
         // full period from now, not at t = 0.
+        // A wall clock that moved back before the last sweep resets the
+        // baseline, so sweeps (and sweep-refusal retries) are not postponed.
+        if self.last_sweep_ms.is_some_and(|l| now < l) {
+            self.last_sweep_ms = Some(now);
+        }
         let last_sweep = *self.last_sweep_ms.get_or_insert(now);
+        // (group, source) refusals already logged this tick; every other
+        // unresolved refusal is logged once at the end of the tick.
+        let mut refused_this_tick: std::collections::HashSet<(String, RefusalSource)> =
+            std::collections::HashSet::new();
 
         let groups = match discover_log_groups(&*self.cw, &self.opts.selector).await {
             Ok(groups) => groups,
@@ -533,6 +542,7 @@ impl FollowJob {
                 && now < r.next_retry_ms
                 && now >= r.refused_at_ms
             {
+                refused_this_tick.insert((name.clone(), RefusalSource::Drain));
                 tracing::warn!(
                     log_group = %name,
                     attempts = r.attempts,
@@ -584,6 +594,7 @@ impl FollowJob {
                     succeeded.push(entry);
                 }
                 Err(DrainError::OverlappingWindow(reason)) => {
+                    refused_this_tick.insert((name.clone(), RefusalSource::Drain));
                     // HWM not advanced. Not retried every tick: the refusal
                     // persists until the operator changes the configuration.
                     let (attempts, backoff) =
@@ -667,10 +678,6 @@ impl FollowJob {
         }
 
         // Reconcile sweep (DESIGN.md §15.1 item 3).
-        // Groups whose sweep refusal was just logged (or backed off, logged
-        // there); every other unresolved sweep refusal is logged below.
-        let mut refused_this_tick: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
         if sweep_due(last_sweep, now, self.opts.reconcile_every_ms) {
             // Re-arm regardless of outcome: a persistently failing sweep
             // must not turn every subsequent tick into a full re-page.
@@ -685,7 +692,7 @@ impl FollowJob {
                     match self.refused.get(&(n.clone(), RefusalSource::Sweep)) {
                         Some(r) if now < r.next_retry_ms && now >= r.refused_at_ms => {
                             backed_off += 1;
-                            refused_this_tick.insert(n.clone());
+                            refused_this_tick.insert((n.clone(), RefusalSource::Sweep));
                             tracing::warn!(
                                 log_group = %n,
                                 attempts = r.attempts,
@@ -699,7 +706,12 @@ impl FollowJob {
                     }
                 }
                 let sweep = self.run_sweep(&sweep_groups, from, to, backed_off).await;
-                refused_this_tick.extend(sweep.refused.iter().map(|(n, _)| n.clone()));
+                refused_this_tick.extend(
+                    sweep
+                        .refused
+                        .iter()
+                        .map(|(n, _)| (n.clone(), RefusalSource::Sweep)),
+                );
                 // A later successful sweep does not clear a sweep refusal: its
                 // range moves forward, so the conflict may simply have aged out
                 // of --reconcile-depth without being repaired. It stays until
@@ -719,13 +731,14 @@ impl FollowJob {
         }
 
         for ((n, src), r) in &self.refused {
-            if *src == RefusalSource::Sweep && !refused_this_tick.contains(n) {
+            if !refused_this_tick.contains(&(n.clone(), *src)) {
                 tracing::warn!(
                     log_group = %n,
+                    source = ?src,
                     attempts = r.attempts,
                     reason = %r.reason,
-                    "follow: reconcile sweep refusal unresolved (overlapping --window grid); \
-                     it is cleared only by restarting follow after the archive is repaired"
+                    "follow: overlap refusal unresolved (overlapping --window grid); it is \
+                     cleared only by restarting follow after the archive is repaired"
                 );
             }
         }

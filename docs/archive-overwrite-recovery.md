@@ -27,9 +27,10 @@ compares each recorded ETag with the object's current ETag. A manifest
 whose contents are malformed, inconsistent or recorded no ETag is a finding
 (exit 4); an S3 request that fails is an error (exit 1). Neither counts as
 clean. On a versioned bucket, a manifest whose latest version is a delete
-marker is also a finding. On an unversioned bucket, a manifest that was
-deleted leaves no trace, so a clean result cannot rule out an overwrite
-hidden that way. For each affected group it reports:
+marker is also a finding. A clean result cannot rule out an overwrite hidden
+by a manifest that left no trace: one deleted while the bucket was not
+versioned, or whose versions and delete markers were removed for good
+(lifecycle rules, `--version-id` deletes). For each affected group it reports:
 
 - the ranges where manifests of different window sizes overlap;
 - each data object that more than one window could have written, with every
