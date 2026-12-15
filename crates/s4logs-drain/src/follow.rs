@@ -88,6 +88,16 @@ fn refusal_backoff_ms(interval_ms: i64, attempts: u32) -> i64 {
     interval.saturating_mul(1i64 << attempts.min(30)).min(cap)
 }
 
+/// Which operation was refused: a drain refusal is cleared only by a later
+/// successful drain of the group, a sweep refusal only by a successful
+/// sweep (a forward drain of new windows proves nothing about the older
+/// range the sweep covers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RefusalSource {
+    Drain,
+    Sweep,
+}
+
 /// Per-group refusal state (in-memory, like the HWM).
 #[derive(Debug, Clone)]
 struct Refused {
@@ -275,6 +285,8 @@ struct SweepOutcome {
     /// Groups whose sweep was refused for an overlapping `--window` grid
     /// (not counted in `groups_failed`; fed into the refusal back-off).
     refused: Vec<(String, OverlapRefusal)>,
+    /// Groups whose sweep succeeded (clears their sweep refusal).
+    succeeded: Vec<String>,
 }
 
 /// One tick's outcome (internal; aggregated into [`FollowSummary`]).
@@ -368,7 +380,7 @@ pub struct FollowJob {
     /// Baseline for [`sweep_due`]; set on the first tick.
     last_sweep_ms: Option<i64>,
     /// group name → overlap-refusal back-off state (see module docs).
-    refused: HashMap<String, Refused>,
+    refused: HashMap<(String, RefusalSource), Refused>,
 }
 
 impl FollowJob {
@@ -490,7 +502,7 @@ impl FollowJob {
         // Groups that are no longer selected drop their refusal state, so the
         // gauge and readiness describe only groups still being archived.
         self.refused
-            .retain(|n, _| groups.iter().any(|(g, _)| g == n));
+            .retain(|(n, _), _| groups.iter().any(|(g, _)| g == n));
         if groups.is_empty() {
             // Not fatal in a daemon: matching groups may be created later.
             tracing::warn!(
@@ -505,10 +517,9 @@ impl FollowJob {
         let mut succeeded: Vec<&(String, crate::cw::LogGroupInfo)> = Vec::new();
         for entry in &groups {
             let (name, info) = entry;
-            if let Some(r) = self.refused.get(name)
+            if let Some(r) = self.refused.get(&(name.clone(), RefusalSource::Drain))
                 && now < r.next_retry_ms
             {
-                rep.groups_refused += 1;
                 tracing::warn!(
                     log_group = %name,
                     attempts = r.attempts,
@@ -543,7 +554,11 @@ impl FollowJob {
             );
             match job.run().await {
                 Ok(report) => {
-                    if self.refused.remove(name).is_some() {
+                    if self
+                        .refused
+                        .remove(&(name.clone(), RefusalSource::Drain))
+                        .is_some()
+                    {
                         tracing::info!(log_group = %name, "follow: overlap refusal cleared");
                     }
                     // Monotonic by construction: drain_range required to > HWM.
@@ -560,8 +575,8 @@ impl FollowJob {
                 Err(DrainError::OverlappingWindow(reason)) => {
                     // HWM not advanced. Not retried every tick: the refusal
                     // persists until the operator changes the configuration.
-                    rep.groups_refused += 1;
-                    let (attempts, backoff) = self.note_refusal(name, (*reason).clone(), now);
+                    let (attempts, backoff) =
+                        self.note_refusal(name, RefusalSource::Drain, (*reason).clone(), now);
                     tracing::error!(
                         log_group = %name,
                         attempts,
@@ -639,10 +654,23 @@ impl FollowJob {
             if let Some((from, to)) =
                 sweep_range(now, self.opts.reconcile_depth_ms, self.opts.min_age_ms)
             {
-                let sweep = self.run_sweep(&groups, from, to).await;
+                // Groups whose sweep is still backing off are not re-paged.
+                let sweep_groups: Vec<(String, crate::cw::LogGroupInfo)> = groups
+                    .iter()
+                    .filter(|(n, _)| {
+                        self.refused
+                            .get(&(n.clone(), RefusalSource::Sweep))
+                            .is_none_or(|r| now >= r.next_retry_ms)
+                    })
+                    .cloned()
+                    .collect();
+                let sweep = self.run_sweep(&sweep_groups, from, to).await;
+                for name in &sweep.succeeded {
+                    self.refused.remove(&(name.clone(), RefusalSource::Sweep));
+                }
                 for (name, reason) in &sweep.refused {
-                    rep.groups_refused += 1;
-                    let (attempts, backoff) = self.note_refusal(name, reason.clone(), now);
+                    let (attempts, backoff) =
+                        self.note_refusal(name, RefusalSource::Sweep, reason.clone(), now);
                     tracing::error!(
                         log_group = %name,
                         attempts,
@@ -654,6 +682,13 @@ impl FollowJob {
             }
         }
 
+        // Readiness and the per-tick count come from the unresolved refusal
+        // state itself: one per selected group, however many operations of
+        // the group were refused or are backing off.
+        rep.groups_refused = groups
+            .iter()
+            .filter(|(g, _)| self.refused.keys().any(|(n, _)| n == g))
+            .count() as u64;
         self.finish_tick(&rep);
         rep
     }
@@ -681,6 +716,7 @@ impl FollowJob {
             windows_drained: 0,
             appended: 0,
             refused: Vec::new(),
+            succeeded: Vec::new(),
         };
         for (name, info) in groups {
             let Some((from, to)) = group_sweep_range(from_ms, to_ms, info.creation_time_ms) else {
@@ -700,6 +736,7 @@ impl FollowJob {
             match job.run().await {
                 Ok(report) => {
                     sweep.groups_ok += 1;
+                    sweep.succeeded.push(name.clone());
                     sweep.windows_reconciled += report.windows_reconciled;
                     sweep.windows_drained += report.windows_drained;
                     sweep.appended += report.appended;
@@ -749,11 +786,18 @@ impl FollowJob {
     }
 
     /// Record a refusal for `name`; returns `(attempts, backoff_ms)`.
-    fn note_refusal(&mut self, name: &str, reason: OverlapRefusal, now: i64) -> (u32, i64) {
-        let attempts = self.refused.get(name).map_or(0, |r| r.attempts) + 1;
+    fn note_refusal(
+        &mut self,
+        name: &str,
+        source: RefusalSource,
+        reason: OverlapRefusal,
+        now: i64,
+    ) -> (u32, i64) {
+        let key = (name.to_owned(), source);
+        let attempts = self.refused.get(&key).map_or(0, |r| r.attempts) + 1;
         let backoff = refusal_backoff_ms(self.opts.interval_ms, attempts);
         self.refused.insert(
-            name.to_owned(),
+            key,
             Refused {
                 attempts,
                 next_retry_ms: now.saturating_add(backoff),
@@ -1445,7 +1489,8 @@ mod tests {
                     assert_eq!(rep.groups_ok + rep.groups_skipped, 1, "/g/b unaffected");
                     assert!(!rep.ok(), "tick {i} is not ok while a group is refused");
                     assert!(!job.status().is_ready());
-                    attempts_seen.push(job.refused["/g/a"].attempts);
+                    attempts_seen
+                        .push(job.refused[&("/g/a".to_owned(), RefusalSource::Drain)].attempts);
                 }
                 // Attempts at ticks 0, 2 and 6 (back-off 2 then 4 intervals).
                 assert_eq!(attempts_seen, vec![1, 1, 2, 2, 2, 2, 3, 3]);
@@ -1481,7 +1526,7 @@ mod tests {
             MockCw::default(),
             vec![group("/g/a", DAY0)],
         );
-        let mut opts = follow_opts(exact("/g/a"));
+        let mut opts = follow_opts(GroupSelector::parse("/g/*").unwrap());
         opts.reconcile_every_ms = 2 * HOUR_MS;
         opts.reconcile_depth_ms = 3 * HOUR_MS;
         let mut job = fx.job(opts);
@@ -1509,7 +1554,17 @@ mod tests {
             "Codex R2 Medium: a refused sweep is not ok"
         );
         assert!(!rep.ok());
-        assert!(job.refused.contains_key("/g/a"));
+        assert!(
+            job.refused
+                .contains_key(&("/g/a".to_owned(), RefusalSource::Sweep))
+        );
+        // Codex R3 Medium: a successful forward drain does not clear a sweep
+        // refusal, and a sweep in back-off is not retried every tick.
+        fx.set_clock(DAY0 + 4 * HOUR_MS + 60_000);
+        let rep = job.tick().await;
+        assert_eq!(rep.groups_ok + rep.groups_skipped, 1);
+        assert_eq!(rep.groups_refused, 1, "still refused");
+        assert!(!rep.ok());
 
         fx.cw.groups.lock().unwrap().clear();
         fx.set_clock(DAY0 + 5 * HOUR_MS);

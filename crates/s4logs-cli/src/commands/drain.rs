@@ -278,9 +278,10 @@ fn refusal_lines(what: &str, r: &OverlapRefusal, prefix: &str) -> Vec<String> {
         format!("{what} REFUSED for {:?}: nothing was written.", r.log_group),
         format!(
             "  reason   : window {} .. {} ({}) overlaps {} already-drained window(s) of a \
-             different size{}. Data objects are named by window start only, so draining \
-             another --window grid over an archived range would overwrite archived data \
-             while the existing manifest still claims it.",
+             different size{}. Data objects are named by window start only: where windows \
+             share a start, draining another --window grid overwrites archived data while \
+             the existing manifest still claims it; other overlaps archive the same time \
+             twice.",
             fmt_ts(w.start_ms),
             fmt_ts(w.end_ms),
             format_window_len(w.end_ms - w.start_ms),

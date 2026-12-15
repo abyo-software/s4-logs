@@ -47,39 +47,51 @@ First stop every writer for the group: `drain` cron jobs, `drain --follow`,
 and anything else that drains into this bucket and prefix.
 
 Choose the window size you keep for the range: normally the one your jobs
-keep using. In the steps below, `K` is an object that the kept window's
-manifest claims and that `audit-archive` reported as `OVERWRITTEN`, and `V`
-is the version the report printed for it.
+keep using. The other window size is the *discarded* grid. Save the report:
+`s4logs audit-archive --log-group G --output json > audit.json`. Every
+claim in it carries `version_id`, the object version that holds the bytes
+that manifest recorded.
 
-1. Restore the bytes of version `V`:
+1. **Quarantine first, before restoring anything.** For every object that a
+   discarded-grid manifest claims, including keys the kept grid also
+   claims, copy the version named by that claim's `version_id` to
+   `quarantine/<same key>`:
+   ```bash
+   aws s3api get-object --bucket B --key "K" --version-id "<claim version_id>" q.obj
+   aws s3api put-object --bucket B --key "quarantine/K" --body q.obj
+   ```
+   Copy the discarded manifests to `quarantine/<same key>` too. The
+   quarantine keeps the archive layout, so
+   `s4logs restore --prefix quarantine/<prefix> …` can read it.
+2. **Restore the kept grid.** For every kept-grid claim reported as
+   `OVERWRITTEN` or `MISSING`, with `recoverable_version_id` `V`:
    ```bash
    aws s3api get-object --bucket B --key "K" --version-id "V" restored.obj
    aws s3api put-object --bucket B --key "K" --body restored.obj \
      [--storage-class <the manifest's storage_class, if it recorded one>]
    ```
    This avoids `copy-object`, whose `--copy-source` must be URL-encoded
-   (archive keys contain `%`). The new object's ETag equals the recorded one
-   only when the ETag is the MD5 of the body (no encryption, or SSE-S3).
-   With SSE-KMS or SSE-C the ETag changes, and `audit-archive` keeps
-   reporting the key as `OVERWRITTEN`. In that case, check instead that the
-   restored body's length and CRC32C match the manifest's `body_len` and
-   `crc32c`. Neither the checker nor this guide can update the manifest's
-   recorded ETag.
-2. Delete K's two sidecars, `index/…/<name>.jsonl.zst.s4index` and
-   `….s4lts`. They describe the newer bytes. `grep` and `restore` fall back
-   to reading the whole object, with a warning.
-3. Quarantine the other window size's manifests in that range, together
-   with their data objects that the kept manifests do not claim (and those
-   objects' sidecars). Copy each key to `quarantine/<same key>`, then delete
-   it from the archive. The quarantine keeps the archive layout, so
-   `s4logs restore --prefix quarantine/<prefix> …` can read it.
-   **Do not delete the quarantine yet.** Drains run at different times can
-   hold events that the kept window lacks (late arrivals). Compare the
-   events from `restore` on both prefixes over the range. Events found only
-   in the quarantine must be brought back, either with `drain --reconcile`
-   on the kept window while CloudWatch still has them, or by keeping the
+   (archive keys contain `%`). With SSE-C, add the `--sse-customer-*`
+   parameters to both commands.
+3. Delete the two sidecars of every restored key:
+   `index/…/<name>.jsonl.zst.s4index` and `….s4lts`. They describe the
+   newer bytes. `grep` and `restore` fall back to reading the whole object,
+   with a warning.
+4. Delete the discarded grid's manifests from the archive, together with
+   the data objects (and sidecars) that only they claim.
+5. **Compare before you drop the quarantine.** Drains run at different
+   times can hold events that the kept grid lacks (late arrivals). Compare
+   `s4logs restore` over the range on both prefixes. Events found only in
+   the quarantine must be brought back, either with `drain --reconcile` on
+   the kept window while CloudWatch still has them, or by keeping the
    quarantine as their archive.
-4. Run `s4logs audit-archive` again. It must report clean (exit 0).
+6. Run `s4logs audit-archive` again. It must report clean (exit 0).
+   - The new object's ETag matches the recorded one only when the ETag is
+     the MD5 of the body (no encryption, or SSE-S3). With SSE-KMS or SSE-C
+     the ETag changes, and the key stays `OVERWRITTEN`. In that case, check
+     that the restored body's length and CRC32C equal the manifest's
+     `body_len` and `crc32c`. Then put the manifest back with that object's
+     new `etag`, edited in the JSON. This manual step has not been verified.
 
 ## 3. Without versioning
 

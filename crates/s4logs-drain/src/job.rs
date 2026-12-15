@@ -162,8 +162,9 @@ impl std::fmt::Display for OverlapRefusal {
             .collect();
         write!(
             f,
-            ". Nothing was written (data objects are named by window start only, so this \
-             drain would overwrite archived data). Re-run with the --window that range was \
+            ". Nothing was written (data objects are named by window start only: where \
+             windows share a start this drain would overwrite archived data, other overlaps \
+             archive the same time twice). Re-run with the --window that range was \
              drained with (the conflicting manifests are {} long; windows are cut at UTC day \
              boundaries, so check the --window of earlier runs), or archive the new window \
              size under a new --prefix",

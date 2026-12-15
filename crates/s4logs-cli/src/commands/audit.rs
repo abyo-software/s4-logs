@@ -78,8 +78,12 @@ pub struct Claim {
     pub window_end_ms: i64,
     pub recorded_etag: Option<String>,
     pub status: ClaimStatus,
-    /// Version id that still holds `recorded_etag` (versioned buckets).
+    /// Version id that still holds `recorded_etag`, for an `OVERWRITTEN` /
+    /// `MISSING` claim (versioned buckets).
     pub recoverable_version_id: Option<String>,
+    /// Version id holding `recorded_etag`, whatever the status: lets the
+    /// bytes of every window be quarantined before anything is restored.
+    pub version_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -244,11 +248,15 @@ fn claim(
         (Some(r), Some(cur)) if *r == cur.etag => ClaimStatus::Current,
         (Some(_), Some(_)) => ClaimStatus::Overwritten,
     };
-    let recoverable_version_id = match (&status, &recorded, versions) {
-        (ClaimStatus::Overwritten | ClaimStatus::Missing, Some(r), Some(vs)) => vs
+    let version_id = match (&recorded, versions) {
+        (Some(r), Some(vs)) => vs
             .iter()
             .find(|v| !v.delete_marker && v.etag == *r)
             .map(|v| v.version_id.clone()),
+        _ => None,
+    };
+    let recoverable_version_id = match status {
+        ClaimStatus::Overwritten | ClaimStatus::Missing => version_id.clone(),
         _ => None,
     };
     Claim {
@@ -257,6 +265,7 @@ fn claim(
         recorded_etag: recorded,
         status,
         recoverable_version_id,
+        version_id,
     }
 }
 
@@ -272,10 +281,10 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
     for (w, m) in inp.manifests {
         if let Some(m) = m {
             for o in &m.objects {
-                claimed
-                    .entry(o.data_key.clone())
-                    .or_default()
-                    .insert(*w, o.etag.as_deref().map(norm_etag));
+                claimed.entry(o.data_key.clone()).or_default().insert(
+                    *w,
+                    o.etag.as_deref().map(norm_etag).filter(|e| !e.is_empty()),
+                );
             }
         }
     }
@@ -357,6 +366,31 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         multi_window_keys,
         changed_objects,
     }
+}
+
+/// Internal contradictions of a decoded manifest (pure; unit-tested). Any
+/// problem makes the manifest unverifiable: duplicate data keys would mask
+/// each other in the analysis, and a record total that does not match its
+/// objects means the object list cannot be trusted.
+pub fn manifest_problems(m: &Manifest) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut keys = BTreeSet::new();
+    for o in &m.objects {
+        if !keys.insert(o.data_key.as_str()) {
+            out.push(format!("duplicate data_key {}", o.data_key));
+        }
+    }
+    let sum: u64 = m.objects.iter().map(|o| o.record_count).sum();
+    if sum != m.record_count {
+        out.push(format!(
+            "record_count {} but objects hold {sum}",
+            m.record_count
+        ));
+    }
+    if m.window_end_ms <= m.window_start_ms {
+        out.push("empty or inverted window".to_owned());
+    }
+    out
 }
 
 /// Human rendering (pure; unit-tested).
@@ -747,7 +781,13 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
                         && m.window_start_ms == r.window.start_ms
                         && m.window_end_ms == r.window.end_ms =>
                 {
-                    manifests.push((r.window, Some(m)));
+                    let problems = manifest_problems(&m);
+                    if problems.is_empty() {
+                        manifests.push((r.window, Some(m)));
+                    } else {
+                        unreadable.push(format!("{} ({})", r.key, problems.join("; ")));
+                        manifests.push((r.window, None));
+                    }
                 }
                 Ok(_) => {
                     unreadable.push(format!("{} (contents do not match the key)", r.key));
@@ -1140,6 +1180,64 @@ mod tests {
         let text = report_lines(&r).join("\n");
         assert!(text.contains("UNPARSEABLE KEYS"), "{text}");
         assert!(!text.contains("clean"), "{text}");
+    }
+
+    #[test]
+    fn manifest_contradictions_are_reported() {
+        // Codex R3 Medium: duplicate keys / record totals must not pass.
+        let win = w(D, D + H);
+        let ok = manifest(win, &[(key(D, 0), "a")]);
+        assert!(manifest_problems(&ok).is_empty());
+        let mut dup = manifest(win, &[(key(D, 0), "a"), (key(D, 0), "b")]);
+        assert!(
+            manifest_problems(&dup)
+                .iter()
+                .any(|p| p.contains("duplicate"))
+        );
+        dup.objects.pop();
+        dup.record_count = 5;
+        assert!(
+            manifest_problems(&dup)
+                .iter()
+                .any(|p| p.contains("record_count 5"))
+        );
+    }
+
+    #[test]
+    fn every_claim_carries_its_version_id() {
+        // Codex R3 High: the discarded grid's current bytes must be
+        // locatable by version before anything is restored.
+        let day = w(D, D + DAY);
+        let ms = vec![
+            (day, Some(manifest(day, &[(key(D, 0), "day")]))),
+            (
+                w(D, D + H),
+                Some(manifest(w(D, D + H), &[(key(D, 0), "h0")])),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D, 0), obj("h0"))]);
+        let versions = BTreeMap::from([(
+            key(D, 0),
+            vec![
+                VersionInfo {
+                    version_id: "v2".into(),
+                    etag: "h0".into(),
+                    is_latest: true,
+                    delete_marker: false,
+                },
+                VersionInfo {
+                    version_id: "v1".into(),
+                    etag: "day".into(),
+                    is_latest: false,
+                    delete_marker: false,
+                },
+            ],
+        )]);
+        let g = run(&ms, &objects, Some(&versions));
+        let k = &g.multi_window_keys[0];
+        assert_eq!(k.claims[0].status, ClaimStatus::Current);
+        assert_eq!(k.claims[0].version_id.as_deref(), Some("v2"));
+        assert_eq!(k.claims[1].version_id.as_deref(), Some("v1"));
     }
 
     #[test]
