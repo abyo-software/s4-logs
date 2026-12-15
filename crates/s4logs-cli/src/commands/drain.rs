@@ -9,13 +9,13 @@ use anyhow::{Context, Result};
 use s4logs_core::store::ObjectStore;
 use s4logs_drain::{
     AwsCwSource, DrainOptions, DrainReport, GroupSelector, LogGroupInfo, MultiDrainReport,
-    ObjectStoreChunkReader, ObjectStoreManifestStore, Progress, ProgressEvent, ReconcileJob,
-    ReconcileReport, RetentionPlan, RetentionRequest, discover_log_groups, drain_groups,
-    enforce_retention,
+    OVERLAP_CONFLICTS_SHOWN, ObjectStoreChunkReader, ObjectStoreManifestStore, OverlapRefusal,
+    Progress, ProgressEvent, ReconcileJob, ReconcileReport, RetentionPlan, RetentionRequest,
+    discover_log_groups, drain_groups, enforce_retention, format_window_len,
 };
 
 use crate::aws;
-use crate::cli::{DrainArgs, GlobalArgs, StorageClassArg, UsageError};
+use crate::cli::{DrainArgs, GlobalArgs, RefusedError, StorageClassArg, UsageError};
 use crate::timearg::{fmt_ts, format_bytes};
 
 fn now_ms() -> i64 {
@@ -90,9 +90,9 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
     }
     let window_ms = base.window_ms;
 
-    // (group name, succeeded) — drives the retention pass and the exit code
+    // (group name, outcome) — drives the retention pass and the exit code
     // for both run modes.
-    let outcomes: Vec<(String, bool)> = if args.reconcile {
+    let outcomes: Vec<(String, Outcome)> = if args.reconcile {
         // Repair mode: re-page manifested windows too, dedup by event
         // identity, append only what is missing. Groups run sequentially —
         // reconcile is a targeted repair tool, not a throughput path.
@@ -113,11 +113,18 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
                     for line in reconcile_lines(&report) {
                         println!("{line}");
                     }
-                    outcomes.push((name.clone(), true));
+                    outcomes.push((name.clone(), Outcome::Ok));
                 }
                 Err(err) => {
-                    println!("Reconcile FAILED for {name:?}: {err:#}");
-                    outcomes.push((name.clone(), false));
+                    if let Some(refusal) = err.overlap_refusal() {
+                        for line in refusal_lines("Reconcile", refusal, &global.prefix) {
+                            println!("{line}");
+                        }
+                        outcomes.push((name.clone(), Outcome::Refused));
+                    } else {
+                        println!("Reconcile FAILED for {name:?}: {err:#}");
+                        outcomes.push((name.clone(), Outcome::Failed));
+                    }
                 }
             }
         }
@@ -140,7 +147,15 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
                         println!("{line}");
                     }
                 }
-                Err(err) => println!("Drain FAILED for {:?}: {err:#}", g.log_group),
+                Err(err) => {
+                    if let Some(refusal) = err.overlap_refusal() {
+                        for line in refusal_lines("Drain", refusal, &global.prefix) {
+                            println!("{line}");
+                        }
+                    } else {
+                        println!("Drain FAILED for {:?}: {err:#}", g.log_group);
+                    }
+                }
             }
         }
         for line in aggregate_lines(&multi) {
@@ -149,7 +164,14 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
         multi
             .groups
             .iter()
-            .map(|g| (g.log_group.clone(), g.result.is_ok()))
+            .map(|g| {
+                let outcome = match &g.result {
+                    Ok(_) => Outcome::Ok,
+                    Err(e) if e.overlap_refusal().is_some() => Outcome::Refused,
+                    Err(_) => Outcome::Failed,
+                };
+                (g.log_group.clone(), outcome)
+            })
             .collect()
     };
 
@@ -160,10 +182,17 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
         }
         let infos: std::collections::HashMap<&str, &LogGroupInfo> =
             groups.iter().map(|(n, i)| (n.as_str(), i)).collect();
-        for (name, ok) in &outcomes {
-            if !ok {
-                println!("Retention gate for {name:?}: skipped (drain failed)");
-                continue;
+        for (name, outcome) in &outcomes {
+            match outcome {
+                Outcome::Ok => {}
+                Outcome::Failed => {
+                    println!("Retention gate for {name:?}: skipped (drain failed)");
+                    continue;
+                }
+                Outcome::Refused => {
+                    println!("Retention gate for {name:?}: skipped (drain refused)");
+                    continue;
+                }
             }
             // Coverage must start at the log group creation time (DESIGN.md
             // §6 step 4) — anything older than that cannot hold events. The
@@ -188,20 +217,120 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
         }
     }
 
-    let failed: Vec<&str> = outcomes
-        .iter()
-        .filter(|(_, ok)| !ok)
-        .map(|(n, _)| n.as_str())
-        .collect();
+    exit_status(&outcomes)
+}
+
+/// Per-group result of a drain / reconcile run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ok,
+    Failed,
+    /// Refused before writing: overlapping `--window` grid.
+    Refused,
+}
+
+/// Exit status: any real failure → error (exit 1, refusals included in the
+/// list); only refusals → [`RefusedError`] (exit 3); else ok.
+fn exit_status(outcomes: &[(String, Outcome)]) -> Result<()> {
+    let names = |want: Outcome| -> Vec<&str> {
+        outcomes
+            .iter()
+            .filter(|(_, o)| *o == want)
+            .map(|(n, _)| n.as_str())
+            .collect()
+    };
+    let failed = names(Outcome::Failed);
+    let refused = names(Outcome::Refused);
     if !failed.is_empty() {
+        let also = if refused.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} refused (overlapping --window grid): {}",
+                refused.len(),
+                refused.join(", ")
+            )
+        };
         anyhow::bail!(
-            "{} of {} log group(s) failed: {}",
+            "{} of {} log group(s) failed: {}{also}",
             failed.len(),
             outcomes.len(),
             failed.join(", ")
         );
     }
+    if !refused.is_empty() {
+        return Err(RefusedError(format!(
+            "{} of {} log group(s) refused (overlapping --window grid, nothing written): {}",
+            refused.len(),
+            outcomes.len(),
+            refused.join(", ")
+        ))
+        .into());
+    }
     Ok(())
+}
+
+/// Human rendering of an overlap refusal: reason, conflicting manifest
+/// windows, next steps (pure; unit-tested).
+fn refusal_lines(what: &str, r: &OverlapRefusal, prefix: &str) -> Vec<String> {
+    let w = r.window;
+    let mut lines = vec![
+        format!("{what} REFUSED for {:?}: nothing was written.", r.log_group),
+        format!(
+            "  reason   : window {} .. {} ({}) overlaps {} already-drained window(s) of a \
+             different size{}. Data objects are named by window start only, so draining \
+             another --window grid over an archived range would overwrite archived data \
+             while the existing manifest still claims it.",
+            fmt_ts(w.start_ms),
+            fmt_ts(w.end_ms),
+            format_window_len(w.end_ms - w.start_ms),
+            r.conflicts.len(),
+            if r.refused_windows > 1 {
+                format!(" ({} requested windows conflict)", r.refused_windows)
+            } else {
+                String::new()
+            }
+        ),
+        "  conflicts with existing manifest window(s):".to_owned(),
+    ];
+    for c in r.conflicts.iter().take(OVERLAP_CONFLICTS_SHOWN) {
+        lines.push(format!(
+            "    {} .. {} ({})",
+            fmt_ts(c.start_ms),
+            fmt_ts(c.end_ms),
+            format_window_len(c.end_ms - c.start_ms)
+        ));
+    }
+    if r.conflicts.len() > OVERLAP_CONFLICTS_SHOWN {
+        lines.push(format!(
+            "    ... and {} more",
+            r.conflicts.len() - OVERLAP_CONFLICTS_SHOWN
+        ));
+    }
+    let lens: Vec<String> = r
+        .existing_window_lengths()
+        .into_iter()
+        .map(format_window_len)
+        .collect();
+    let windows = lens
+        .iter()
+        .map(|l| format!("--window {l}"))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    lines.push("  next steps:".to_owned());
+    lines.push(format!(
+        "    - re-run with the window this range was drained with: {windows}"
+    ));
+    lines.push(format!(
+        "    - or archive the new window size under a new --prefix (the existing archive \
+         stays readable with --prefix {prefix})"
+    ));
+    lines.push(format!(
+        "    - check whether earlier runs already overwrote data: s4logs audit-archive \
+         --log-group {:?}",
+        r.log_group
+    ));
+    lines
 }
 
 /// Aggregate footer for multi-group drains (pure; empty for single-group
@@ -506,6 +635,94 @@ mod tests {
         assert!(text.contains("2/3 log groups"), "{text}");
         assert!(text.contains("records : 12"), "{text}");
         assert!(text.contains("FAILED groups (1): /bad"), "{text}");
+    }
+
+    fn refusal() -> OverlapRefusal {
+        OverlapRefusal {
+            log_group: "/app/orders".into(),
+            window: Window {
+                start_ms: DAY0,
+                end_ms: DAY0 + HOUR,
+            },
+            refused_windows: 2,
+            conflicts: vec![Window {
+                start_ms: DAY0,
+                end_ms: DAY0 + 24 * HOUR,
+            }],
+        }
+    }
+
+    #[test]
+    fn refusal_lines_give_reason_conflicts_and_next_steps() {
+        let text = refusal_lines("Drain", &refusal(), "s4logs").join("\n");
+        assert!(
+            text.contains("Drain REFUSED for \"/app/orders\": nothing was written"),
+            "{text}"
+        );
+        assert!(
+            text.contains("window 2024-06-05T00:00:00.000Z .. 2024-06-05T01:00:00.000Z (1h)"),
+            "{text}"
+        );
+        assert!(text.contains("2 requested windows conflict"), "{text}");
+        assert!(
+            text.contains("    2024-06-05T00:00:00.000Z .. 2024-06-06T00:00:00.000Z (24h)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("re-run with the window this range was drained with: --window 24h"),
+            "{text}"
+        );
+        assert!(text.contains("new --prefix"), "{text}");
+        assert!(text.contains("--prefix s4logs)"), "{text}");
+        assert!(
+            text.contains("s4logs audit-archive --log-group \"/app/orders\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn refusal_lines_cap_the_conflict_list() {
+        let mut r = refusal();
+        r.conflicts = (0..(OVERLAP_CONFLICTS_SHOWN as i64 + 3))
+            .map(|i| Window {
+                start_ms: DAY0 + i * 2 * HOUR,
+                end_ms: DAY0 + i * 2 * HOUR + 2 * HOUR,
+            })
+            .collect();
+        let text = refusal_lines("Reconcile", &r, "p").join("\n");
+        assert!(text.starts_with("Reconcile REFUSED"), "{text}");
+        assert!(text.contains("... and 3 more"), "{text}");
+        assert!(text.contains("--window 2h"), "{text}");
+    }
+
+    #[test]
+    fn exit_status_distinguishes_refusals_from_failures() {
+        use crate::cli::RefusedError;
+        let o = |n: &str, x: Outcome| (n.to_owned(), x);
+        assert!(exit_status(&[o("/a", Outcome::Ok)]).is_ok());
+
+        let only_refused =
+            exit_status(&[o("/a", Outcome::Ok), o("/b", Outcome::Refused)]).unwrap_err();
+        let refused = only_refused
+            .downcast_ref::<RefusedError>()
+            .expect("refusal-only runs map to RefusedError (exit 3)");
+        assert!(
+            refused.0.contains("1 of 2 log group(s) refused"),
+            "{refused}"
+        );
+
+        let mixed =
+            exit_status(&[o("/b", Outcome::Refused), o("/c", Outcome::Failed)]).unwrap_err();
+        assert!(
+            mixed.downcast_ref::<RefusedError>().is_none(),
+            "a real failure dominates (exit 1)"
+        );
+        let msg = format!("{mixed}");
+        assert!(msg.contains("1 of 2 log group(s) failed: /c"), "{msg}");
+        assert!(
+            msg.contains("1 refused (overlapping --window grid): /b"),
+            "{msg}"
+        );
     }
 
     #[test]

@@ -34,6 +34,20 @@
 //! the next tick. The first sweep fires one full period after start, not at
 //! t = 0 (the start-up drain already covers the recent past).
 //!
+//! # Overlap refusals (different `--window` grid)
+//!
+//! A group whose drain is refused because its windows overlap
+//! already-drained windows of another extent
+//! ([`crate::job::OverlapRefusal`]) is a configuration problem that does not
+//! heal by itself, so follow does not retry it every tick: the group is
+//! backed off exponentially (2, 4, 8, … ticks' worth of `interval`, capped at
+//! [`MAX_REFUSAL_BACKOFF_MS`] or one interval if that is longer), and every
+//! tick in between still logs the refusal at WARN, keeps `/ready` at 503
+//! (the tick is not ok) and exports `s4logs_follow_groups_refused`. Each
+//! actual refused attempt increments
+//! `s4logs_drain_refused_total{reason="overlapping_window"}`. Other groups
+//! are unaffected.
+//!
 //! # Failure policy & shutdown
 //!
 //! Group failures are logged + counted and never stop the remaining groups;
@@ -54,10 +68,33 @@ use s4logs_core::sink::ChunkSink;
 
 use crate::cw::CwSource;
 use crate::discover::{GroupSelector, discover_log_groups};
-use crate::job::{DrainError, DrainJob, DrainOptions};
+use crate::job::{DrainError, DrainJob, DrainOptions, OverlapRefusal};
 use crate::manifest::ManifestStore;
 use crate::reconcile::{ChunkReader, ReconcileJob};
 use crate::retention::RetentionRequest;
+
+/// Upper bound of the per-group back-off after an overlap refusal (unless
+/// `interval` itself is longer). See the module docs.
+pub const MAX_REFUSAL_BACKOFF_MS: i64 = 3_600_000;
+
+/// Gauge: groups currently refused for an overlapping `--window` grid.
+pub const FOLLOW_GROUPS_REFUSED_METRIC: &str = "s4logs_follow_groups_refused";
+
+/// Back-off after the `attempts`-th consecutive refusal: `interval * 2^attempts`,
+/// capped at `max(MAX_REFUSAL_BACKOFF_MS, interval)`.
+fn refusal_backoff_ms(interval_ms: i64, attempts: u32) -> i64 {
+    let interval = interval_ms.max(1);
+    let cap = MAX_REFUSAL_BACKOFF_MS.max(interval);
+    interval.saturating_mul(1i64 << attempts.min(30)).min(cap)
+}
+
+/// Per-group refusal state (in-memory, like the HWM).
+#[derive(Debug, Clone)]
+struct Refused {
+    attempts: u32,
+    next_retry_ms: i64,
+    reason: OverlapRefusal,
+}
 
 /// Everything `s4logs drain --follow` configures (DESIGN.md §15.2).
 #[derive(Debug, Clone)]
@@ -182,6 +219,9 @@ pub struct FollowSummary {
     /// Per-group drain outcomes summed over all ticks.
     pub group_drains_ok: u64,
     pub group_drains_failed: u64,
+    /// Group-ticks refused or backed off for an overlapping `--window` grid
+    /// (not included in `group_drains_failed`).
+    pub group_drains_refused: u64,
     /// Group-ticks skipped because no new complete range existed
     /// (`now - min_age <= HWM`, clock regression included).
     pub groups_skipped: u64,
@@ -203,6 +243,7 @@ impl FollowSummary {
         }
         self.group_drains_ok += rep.groups_ok;
         self.group_drains_failed += rep.groups_failed;
+        self.group_drains_refused += rep.groups_refused;
         self.groups_skipped += rep.groups_skipped;
         self.retention_failures += rep.retention_failed;
         self.records += rep.records;
@@ -240,6 +281,8 @@ struct TickReport {
     discovery_failed: bool,
     groups_ok: u64,
     groups_failed: u64,
+    /// Refused for an overlapping grid this tick, or still backing off.
+    groups_refused: u64,
     groups_skipped: u64,
     windows_processed: u64,
     windows_skipped: u64,
@@ -256,7 +299,10 @@ impl TickReport {
     /// Sweep failures are tracked separately
     /// (`s4logs_follow_reconcile_sweeps_total`) and do not flip the tick.
     fn ok(&self) -> bool {
-        !self.discovery_failed && self.groups_failed == 0 && self.retention_failed == 0
+        !self.discovery_failed
+            && self.groups_failed == 0
+            && self.groups_refused == 0
+            && self.retention_failed == 0
     }
 }
 
@@ -318,6 +364,8 @@ pub struct FollowJob {
     hwm: HashMap<String, i64>,
     /// Baseline for [`sweep_due`]; set on the first tick.
     last_sweep_ms: Option<i64>,
+    /// group name → overlap-refusal back-off state (see module docs).
+    refused: HashMap<String, Refused>,
 }
 
 impl FollowJob {
@@ -338,6 +386,7 @@ impl FollowJob {
             status: FollowStatus::default(),
             hwm: HashMap::new(),
             last_sweep_ms: None,
+            refused: HashMap::new(),
         }
     }
 
@@ -449,6 +498,20 @@ impl FollowJob {
         let mut succeeded: Vec<&(String, crate::cw::LogGroupInfo)> = Vec::new();
         for entry in &groups {
             let (name, info) = entry;
+            if let Some(r) = self.refused.get(name)
+                && now < r.next_retry_ms
+            {
+                rep.groups_refused += 1;
+                tracing::warn!(
+                    log_group = %name,
+                    attempts = r.attempts,
+                    retry_in_ms = r.next_retry_ms - now,
+                    reason = %r.reason,
+                    "follow: group drain still refused (overlapping --window grid); \
+                     backing off — fix --window or --prefix and restart"
+                );
+                continue;
+            }
             let Some((from, to)) =
                 drain_range(self.hwm.get(name).copied(), info.creation_time_ms, to_ms)
             else {
@@ -473,6 +536,9 @@ impl FollowJob {
             );
             match job.run().await {
                 Ok(report) => {
+                    if self.refused.remove(name).is_some() {
+                        tracing::info!(log_group = %name, "follow: overlap refusal cleared");
+                    }
                     // Monotonic by construction: drain_range required to > HWM.
                     self.hwm.insert(name.clone(), to);
                     rep.groups_ok += 1;
@@ -483,6 +549,30 @@ impl FollowJob {
                     rep.compressed_bytes += report.compressed_bytes;
                     rep.objects_written += report.objects_written;
                     succeeded.push(entry);
+                }
+                Err(DrainError::OverlappingWindow(reason)) => {
+                    // HWM not advanced. Not retried every tick: the refusal
+                    // persists until the operator changes the configuration.
+                    let attempts = self.refused.get(name).map_or(0, |r| r.attempts) + 1;
+                    let backoff = refusal_backoff_ms(self.opts.interval_ms, attempts);
+                    rep.groups_refused += 1;
+                    tracing::error!(
+                        log_group = %name,
+                        attempts,
+                        retry_in_ms = backoff,
+                        from_ms = from,
+                        to_ms = to,
+                        "follow: group drain {reason}; nothing was written. Restart follow \
+                         with that --window, or with a new --prefix"
+                    );
+                    self.refused.insert(
+                        name.clone(),
+                        Refused {
+                            attempts,
+                            next_retry_ms: now.saturating_add(backoff),
+                            reason: *reason,
+                        },
+                    );
                 }
                 Err(err) => {
                     // HWM not advanced: the same range is retried next tick.
@@ -647,6 +737,7 @@ impl FollowJob {
         self.status.set(ok);
         let result = if ok { "ok" } else { "error" };
         metrics::counter!("s4logs_follow_ticks_total", "result" => result).increment(1);
+        metrics::gauge!(FOLLOW_GROUPS_REFUSED_METRIC).set(self.refused.len() as f64);
         if ok {
             metrics::gauge!("s4logs_follow_last_success_unix").set((rep.now_ms / 1000) as f64);
         }
@@ -654,6 +745,7 @@ impl FollowJob {
             ok,
             groups_ok = rep.groups_ok,
             groups_failed = rep.groups_failed,
+            groups_refused = rep.groups_refused,
             groups_skipped = rep.groups_skipped,
             windows_processed = rep.windows_processed,
             records = rep.records,
@@ -1279,6 +1371,85 @@ mod tests {
     }
 
     // -- pure range/schedule math ---------------------------------------------------
+
+    // -- overlap refusal back-off -----------------------------------------------
+
+    #[test]
+    fn overlap_refusal_backs_off_keeps_reporting_and_spares_other_groups() {
+        // /g/a was drained on a 24h grid; follow runs on the default 1h grid.
+        // Every tick reports the refusal (tick not ok, /ready false), but the
+        // drain is only re-attempted after 2, 4, 8 ... intervals; /g/b drains
+        // normally throughout; nothing is written for /g/a.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let t0 = DAY0 + 2 * HOUR_MS;
+                let fx = Fx::new(
+                    t0,
+                    MockCw::default(),
+                    vec![group("/g/a", DAY0), group("/g/b", DAY0)],
+                );
+                fx.manifests
+                    .put(
+                        &manifest_key("s4logs", ACCT, "/g/a", DAY0, DAY0 + crate::window::DAY_MS),
+                        valid_manifest("/g/a", DAY0, DAY0 + crate::window::DAY_MS),
+                    )
+                    .await
+                    .unwrap();
+                let opts = follow_opts(GroupSelector::parse("/g/*").unwrap());
+                let interval = opts.interval_ms;
+                let mut job = fx.job(opts);
+                let mut attempts_seen = Vec::new();
+                for i in 0..8 {
+                    fx.set_clock(t0 + i * interval);
+                    let rep = job.tick().await;
+                    assert_eq!(rep.groups_refused, 1, "tick {i} reports the refusal");
+                    assert_eq!(rep.groups_failed, 0, "tick {i}");
+                    assert_eq!(rep.groups_ok + rep.groups_skipped, 1, "/g/b unaffected");
+                    assert!(!rep.ok(), "tick {i} is not ok while a group is refused");
+                    assert!(!job.status().is_ready());
+                    attempts_seen.push(job.refused["/g/a"].attempts);
+                }
+                // Attempts at ticks 0, 2 and 6 (back-off 2 then 4 intervals).
+                assert_eq!(attempts_seen, vec![1, 1, 2, 2, 2, 2, 3, 3]);
+                assert!(!job.hwm.contains_key("/g/a"), "HWM not advanced");
+                assert!(
+                    fx.sink
+                        .keys()
+                        .iter()
+                        .all(|k| !k.contains("loggroup=%2Fg%2Fa")),
+                    "nothing written for the refused group"
+                );
+                assert!(manifest_exists(&fx, "/g/b", DAY0, DAY0 + HOUR_MS).await);
+            });
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"s4logs_drain_refused_total{reason="overlapping_window"} 3"#),
+            "one count per actual attempt: {rendered}"
+        );
+        assert!(
+            rendered.contains("s4logs_follow_groups_refused 1"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn refusal_backoff_doubles_and_caps() {
+        assert_eq!(refusal_backoff_ms(60_000, 1), 120_000);
+        assert_eq!(refusal_backoff_ms(60_000, 2), 240_000);
+        assert_eq!(refusal_backoff_ms(60_000, 6), MAX_REFUSAL_BACKOFF_MS);
+        assert_eq!(refusal_backoff_ms(60_000, 1_000), MAX_REFUSAL_BACKOFF_MS);
+        // An interval longer than the cap backs off one interval at a time.
+        let day = crate::window::DAY_MS;
+        assert_eq!(refusal_backoff_ms(day, 3), day);
+        assert_eq!(refusal_backoff_ms(0, 1), 2, "interval clamped to >= 1 ms");
+    }
 
     #[test]
     fn drain_range_semantics() {

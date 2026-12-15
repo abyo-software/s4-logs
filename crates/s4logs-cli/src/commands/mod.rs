@@ -1,6 +1,7 @@
 //! Subcommand implementations. `main.rs` stays thin; each module owns one
 //! verb and keeps AWS-touching code minimal around pure, unit-tested cores.
 
+pub mod audit;
 pub mod drain;
 pub mod follow;
 pub mod grep;

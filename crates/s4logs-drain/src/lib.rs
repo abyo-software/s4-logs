@@ -54,8 +54,10 @@ pub use cw::{AwsCwSource, BackoffConfig, CwError, CwEvent, CwEventPage, CwSource
 pub use discover::{DiscoverError, GroupSelector, discover_log_groups};
 pub use follow::{FollowJob, FollowOptions, FollowStatus, FollowSummary};
 pub use job::{
-    CW_ASSUMED_GZIP_RATIO, CW_STORAGE_USD_PER_GIB_MONTH, DrainError, DrainJob, DrainOptions,
-    DrainReport, GroupDrainResult, MultiDrainReport, S3_STORAGE_USD_PER_GIB_MONTH, drain_groups,
+    CW_ASSUMED_GZIP_RATIO, CW_STORAGE_USD_PER_GIB_MONTH, DRAIN_REFUSED_METRIC, DrainError,
+    DrainJob, DrainOptions, DrainReport, GroupDrainResult, MultiDrainReport,
+    OVERLAP_CONFLICTS_SHOWN, OverlapRefusal, S3_STORAGE_USD_PER_GIB_MONTH, drain_groups,
+    format_window_len,
 };
 pub use manifest::{
     DRAIN_VERSION, MANIFEST_VERSION, Manifest, ManifestError, ManifestObject, ManifestStore,

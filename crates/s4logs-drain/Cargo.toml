@@ -41,5 +41,8 @@ aws-smithy-mocks = "0.2"
 # `test-util` unlocks the dummy-credential config `mock_client!` needs.
 aws-sdk-cloudwatchlogs = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
+# Renders the facade counters in the overlap-refusal metric tests (same
+# exporter the CLI installs for --metrics-addr; already in the lock file).
+metrics-exporter-prometheus.workspace = true
 # `test-util` for the paused-clock follow-loop tests (virtual tick timing).
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

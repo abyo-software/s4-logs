@@ -228,6 +228,17 @@ pub enum ReconcileError {
     TooManyAttempts { window_start_ms: i64, max: u32 },
 }
 
+impl ReconcileError {
+    /// The overlap refusal, if this error is one (see
+    /// [`crate::job::OverlapRefusal`]).
+    pub fn overlap_refusal(&self) -> Option<&crate::job::OverlapRefusal> {
+        match self {
+            ReconcileError::Drain(d) => d.overlap_refusal(),
+            _ => None,
+        }
+    }
+}
+
 /// What happened to one window during a reconcile run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowAction {
@@ -698,6 +709,8 @@ mod tests {
         let job = fx.reconcile_job(base_events(), opts());
         let err = job.run().await.unwrap_err();
         assert!(format!("{err}").contains("overlaps"), "{err}");
+        let r = err.overlap_refusal().expect("typed overlap refusal");
+        assert_eq!(r.existing_window_lengths(), vec![crate::window::DAY_MS]);
         assert_eq!(fx.sink.keys(), keys_before);
     }
 

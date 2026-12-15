@@ -46,6 +46,128 @@ pub enum DrainError {
     Window(#[from] WindowError),
     #[error("invalid drain options: {0}")]
     BadOptions(String),
+    /// The drain (or reconcile) was refused before any S3 write or event
+    /// read because a window overlaps an already-drained window of a
+    /// different extent (another `--window` grid). See [`OverlapRefusal`].
+    #[error("{0}")]
+    OverlappingWindow(Box<OverlapRefusal>),
+}
+
+impl DrainError {
+    /// The overlap refusal, if this error is one.
+    pub fn overlap_refusal(&self) -> Option<&OverlapRefusal> {
+        match self {
+            DrainError::OverlappingWindow(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// Metric incremented on every overlap refusal (drain, reconcile, follow):
+/// `s4logs_drain_refused_total{reason="overlapping_window"}`. A no-op unless
+/// the host process installed a recorder (`drain --follow --metrics-addr`).
+pub const DRAIN_REFUSED_METRIC: &str = "s4logs_drain_refused_total";
+
+/// Why a drain was refused: the first requested window that overlaps an
+/// existing manifest's window without matching it, and every existing
+/// manifest window any requested window conflicts with.
+///
+/// Base data objects are named `{window_start_ms}-{seq}` (no window end), so
+/// a re-drain on another grid would overwrite the existing window's objects
+/// while its manifest kept claiming them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapRefusal {
+    pub log_group: String,
+    /// The first requested window that conflicts.
+    pub window: Window,
+    /// Requested windows that conflict (`window` included).
+    pub refused_windows: usize,
+    /// Distinct existing manifest windows that conflict, sorted.
+    pub conflicts: Vec<Window>,
+}
+
+/// How many conflicting manifest windows the refusal message spells out.
+pub const OVERLAP_CONFLICTS_SHOWN: usize = 5;
+
+impl OverlapRefusal {
+    /// Distinct lengths (ms) of the conflicting manifest windows, longest
+    /// first. Windows are cut at UTC day boundaries, so the longest is the
+    /// `--window` the range was most likely drained with.
+    pub fn existing_window_lengths(&self) -> Vec<i64> {
+        let mut v: Vec<i64> = self
+            .conflicts
+            .iter()
+            .map(|w| w.end_ms - w.start_ms)
+            .collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.dedup();
+        v
+    }
+}
+
+/// `3600000` → `1h`, `86400000` → `24h`, `1800000` → `30m`, else `…ms`.
+pub fn format_window_len(ms: i64) -> String {
+    if ms > 0 && ms % HOUR_MS == 0 {
+        format!("{}h", ms / HOUR_MS)
+    } else if ms > 0 && ms % 60_000 == 0 {
+        format!("{}m", ms / 60_000)
+    } else if ms > 0 && ms % 1000 == 0 {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+impl std::fmt::Display for OverlapRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let w = self.window;
+        write!(
+            f,
+            "refused: window [{}, {}) ({}) of {} overlaps {} already-drained window(s) of a \
+             different extent (another --window grid): ",
+            w.start_ms,
+            w.end_ms,
+            format_window_len(w.end_ms - w.start_ms),
+            self.log_group,
+            self.conflicts.len()
+        )?;
+        for (i, c) in self
+            .conflicts
+            .iter()
+            .take(OVERLAP_CONFLICTS_SHOWN)
+            .enumerate()
+        {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(
+                f,
+                "[{}, {}) ({})",
+                c.start_ms,
+                c.end_ms,
+                format_window_len(c.end_ms - c.start_ms)
+            )?;
+        }
+        if self.conflicts.len() > OVERLAP_CONFLICTS_SHOWN {
+            write!(
+                f,
+                " and {} more",
+                self.conflicts.len() - OVERLAP_CONFLICTS_SHOWN
+            )?;
+        }
+        let lens: Vec<String> = self
+            .existing_window_lengths()
+            .into_iter()
+            .map(format_window_len)
+            .collect();
+        write!(
+            f,
+            ". Nothing was written (data objects are named by window start only, so this \
+             drain would overwrite archived data). Re-run with the --window that range was \
+             drained with ({}), or archive the new window size under a new --prefix",
+            lens.join(" / ")
+        )
+    }
 }
 
 /// Everything `s4logs drain` (wave 2D CLI) configures.
@@ -460,21 +582,36 @@ impl DrainJob {
             .iter()
             .filter_map(|k| parse_manifest_key_window(k))
             .collect();
+        let mut first: Option<Window> = None;
+        let mut refused_windows = 0usize;
+        let mut conflicts: Vec<Window> = Vec::new();
         for w in wins {
-            if let Some(e) = existing.iter().find(|e| {
+            let mut hit = false;
+            for e in existing.iter().filter(|e| {
                 e.start_ms < w.end_ms
                     && w.start_ms < e.end_ms
                     && (e.start_ms, e.end_ms) != (w.start_ms, w.end_ms)
             }) {
-                return Err(DrainError::BadOptions(format!(
-                    "window [{}, {}) overlaps the already-drained window [{}, {}) of {} \
-                     (different --window grid); re-run with the --window that range was \
-                     drained with. Nothing was written.",
-                    w.start_ms, w.end_ms, e.start_ms, e.end_ms, opts.log_group
-                )));
+                hit = true;
+                conflicts.push(*e);
+            }
+            if hit {
+                refused_windows += 1;
+                first.get_or_insert(*w);
             }
         }
-        Ok(())
+        let Some(window) = first else {
+            return Ok(());
+        };
+        conflicts.sort_unstable();
+        conflicts.dedup();
+        metrics::counter!(DRAIN_REFUSED_METRIC, "reason" => "overlapping_window").increment(1);
+        Err(DrainError::OverlappingWindow(Box::new(OverlapRefusal {
+            log_group: opts.log_group.clone(),
+            window,
+            refused_windows,
+            conflicts,
+        })))
     }
 
     /// Drain one window (manifest-skip, page → chunk → PUT → manifest).
@@ -859,6 +996,80 @@ mod tests {
         day.window_ms = DAY_MS;
         let again = DrainJob::new(Arc::new(MockCw::default()), sink, manifests, day);
         assert_eq!(again.run().await.unwrap().windows_skipped, 1);
+    }
+
+    #[test]
+    fn overlap_refusal_is_typed_lists_conflicts_and_is_counted() {
+        // The refusal carries the first conflicting window, how many requested
+        // windows conflict, every conflicting manifest window, and bumps
+        // s4logs_drain_refused_total{reason="overlapping_window"}.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (err, sink_keys_before, sink_keys_after) =
+            metrics::with_local_recorder(&recorder, || {
+                rt.block_on(async {
+                    let mut day = opts(DAY0, DAY0 + DAY_MS);
+                    day.window_ms = DAY_MS;
+                    let mut cw = MockCw::default();
+                    cw.events.push(crate::testutil::event(DAY0 + 1, "a"));
+                    let (job_day, sink, manifests) = job(cw, day);
+                    job_day.run().await.unwrap();
+                    let before = sink.keys();
+                    // Hourly re-drain of [D-1h, D+2h): [D-1h, D) has no
+                    // conflict, [D, D+1h) and [D+1h, D+2h) do.
+                    let hourly = DrainJob::new(
+                        Arc::new(MockCw::default()),
+                        sink.clone(),
+                        manifests.clone(),
+                        opts(DAY0 - HOUR_MS, DAY0 + 2 * HOUR_MS),
+                    );
+                    let err = hourly.run().await.unwrap_err();
+                    // A second refused attempt counts again.
+                    assert!(hourly.run().await.is_err());
+                    (err, before, sink.keys())
+                })
+            });
+        assert_eq!(sink_keys_before, sink_keys_after, "nothing written");
+        let r = err.overlap_refusal().expect("typed overlap refusal");
+        assert_eq!(
+            r.window,
+            Window {
+                start_ms: DAY0,
+                end_ms: DAY0 + HOUR_MS
+            }
+        );
+        assert_eq!(r.refused_windows, 2);
+        assert_eq!(
+            r.conflicts,
+            vec![Window {
+                start_ms: DAY0,
+                end_ms: DAY0 + DAY_MS
+            }]
+        );
+        assert_eq!(r.existing_window_lengths(), vec![DAY_MS]);
+        let msg = err.to_string();
+        assert!(msg.contains("(1h)") && msg.contains("(24h)"), "{msg}");
+        assert!(msg.contains("Nothing was written"), "{msg}");
+        assert!(msg.contains("new --prefix"), "{msg}");
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"s4logs_drain_refused_total{reason="overlapping_window"} 2"#),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn format_window_len_units() {
+        assert_eq!(format_window_len(DAY_MS), "24h");
+        assert_eq!(format_window_len(HOUR_MS), "1h");
+        assert_eq!(format_window_len(30 * 60_000), "30m");
+        assert_eq!(format_window_len(90_000), "90s");
+        assert_eq!(format_window_len(1500), "1500ms");
+        assert_eq!(format_window_len(0), "0ms");
     }
 
     #[tokio::test]

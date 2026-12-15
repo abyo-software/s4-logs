@@ -1,6 +1,8 @@
 //! s4logs — CLI entrypoint (DESIGN.md §9). Thin shell: parse args, init
 //! tracing (stderr — stdout carries data), dispatch to `commands::*`, map
-//! errors to exit codes: 0 ok, 1 runtime error, 2 usage error.
+//! errors to exit codes: 0 ok, 1 runtime error, 2 usage error, 3 drain /
+//! reconcile refused (overlapping `--window` grid, nothing written),
+//! 4 `audit-archive` found overlapping or overwritten archive data.
 
 mod aws;
 mod cli;
@@ -10,7 +12,10 @@ mod timearg;
 
 use clap::Parser;
 
-use crate::cli::{Cli, Cmd, LogFormat, UsageError};
+use crate::cli::{
+    AuditFindings, Cli, Cmd, EXIT_AUDIT_FINDINGS, EXIT_REFUSED_OVERLAP, LogFormat, RefusedError,
+    UsageError,
+};
 
 #[tokio::main]
 async fn main() {
@@ -20,6 +25,14 @@ async fn main() {
         if let Some(usage) = err.downcast_ref::<UsageError>() {
             eprintln!("s4logs: usage error: {usage}");
             std::process::exit(2);
+        }
+        if let Some(refused) = err.downcast_ref::<RefusedError>() {
+            eprintln!("s4logs: refused: {refused}");
+            std::process::exit(EXIT_REFUSED_OVERLAP);
+        }
+        if let Some(found) = err.downcast_ref::<AuditFindings>() {
+            eprintln!("s4logs: audit-archive: {found}");
+            std::process::exit(EXIT_AUDIT_FINDINGS);
         }
         eprintln!("s4logs: error: {err:#}");
         std::process::exit(1);
@@ -33,6 +46,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Grep(args) => commands::grep::run(&cli.global, &args).await,
         Cmd::Restore(args) => commands::restore::run(&cli.global, &args).await,
         Cmd::Report(args) => commands::report::run(&cli.global, &args).await,
+        Cmd::AuditArchive(args) => commands::audit::run(&cli.global, &args).await,
         Cmd::Serve(args) => commands::serve::run(&cli.global, &args).await,
         Cmd::Version => {
             println!("s4logs {}", env!("CARGO_PKG_VERSION"));

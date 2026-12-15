@@ -23,6 +23,42 @@ impl std::fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
+/// Exit code of a drain / reconcile that was refused because a window
+/// overlaps already-drained windows of another `--window` grid (nothing was
+/// written). Documented in README "Exit codes".
+pub const EXIT_REFUSED_OVERLAP: i32 = 3;
+
+/// Exit code of `audit-archive` when it found overlapping manifests or
+/// overwritten data objects. Documented in README "Exit codes".
+pub const EXIT_AUDIT_FINDINGS: i32 = 4;
+
+/// Every failed group was refused for an overlapping `--window` grid (the
+/// per-group reasons were already printed). `main` maps this to
+/// [`EXIT_REFUSED_OVERLAP`].
+#[derive(Debug)]
+pub struct RefusedError(pub String);
+
+impl std::fmt::Display for RefusedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RefusedError {}
+
+/// `audit-archive` found problems (already printed). `main` maps this to
+/// [`EXIT_AUDIT_FINDINGS`].
+#[derive(Debug)]
+pub struct AuditFindings(pub String);
+
+impl std::fmt::Display for AuditFindings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AuditFindings {}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "s4logs",
@@ -124,6 +160,13 @@ pub enum Cmd {
     /// savings, window coverage. Reads manifests only — zero CloudWatch API
     /// calls, zero S3 data-object reads
     Report(ReportArgs),
+    /// Read-only archive check: manifests whose windows overlap without being
+    /// equal (a re-drain on another --window), data objects more than one
+    /// window could have written and whether they were overwritten, bucket
+    /// versioning and the versions of those keys. S3 reads only (ListObjectsV2,
+    /// GetObject, GetBucketVersioning, ListObjectVersions), no CloudWatch.
+    /// Exit 0 clean, 4 findings, 1 error
+    AuditArchive(AuditArchiveArgs),
     /// Run the PutLogEvents-compatible gateway (Mode B)
     Serve(ServeArgs),
     /// Print the version
@@ -402,6 +445,20 @@ pub enum ReportOutput {
     Table,
     /// Machine-readable JSON document
     Json,
+}
+
+/// `s4logs audit-archive` — see [`Cmd::AuditArchive`]. `--account` (global)
+/// is optional here: without it every account under `--prefix` is checked.
+#[derive(Debug, Args)]
+pub struct AuditArchiveArgs {
+    /// Only these archived log groups — exact name or glob (globset syntax);
+    /// default: every group with manifests under --prefix
+    #[arg(long)]
+    pub log_group: Option<String>,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = ReportOutput::Table)]
+    pub output: ReportOutput,
 }
 
 /// `s4logs report` reads **drain manifests only**: no CloudWatch API calls,

@@ -179,6 +179,13 @@ fn summary_lines(s: &FollowSummary) -> Vec<String> {
             s.objects_written
         ),
     ];
+    if s.group_drains_refused > 0 {
+        lines.push(format!(
+            "  refused      : {} group-tick(s) refused or backed off (overlapping --window \
+             grid; nothing written) — see logs",
+            s.group_drains_refused
+        ));
+    }
     if s.retention_failures > 0 {
         lines.push(format!(
             "  retention    : {} gate error(s) — see logs",
@@ -242,6 +249,7 @@ mod tests {
             ticks_failed: 1,
             group_drains_ok: 20,
             group_drains_failed: 2,
+            group_drains_refused: 0,
             groups_skipped: 3,
             sweeps_ok: 1,
             sweeps_failed: 0,
@@ -260,6 +268,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("retention"), "no retention line when clean");
+        assert!(!text.contains("refused"), "no refusal line when clean");
 
         let with_retention = FollowSummary {
             retention_failures: 2,
@@ -267,5 +276,15 @@ mod tests {
         };
         let text = summary_lines(&with_retention).join("\n");
         assert!(text.contains("retention    : 2 gate error(s)"), "{text}");
+
+        let with_refusals = FollowSummary {
+            group_drains_refused: 5,
+            ..s
+        };
+        let text = summary_lines(&with_refusals).join("\n");
+        assert!(
+            text.contains("refused      : 5 group-tick(s) refused or backed off"),
+            "{text}"
+        );
     }
 }

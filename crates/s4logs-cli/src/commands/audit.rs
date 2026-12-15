@@ -1,0 +1,984 @@
+//! `s4logs audit-archive` — read-only check for archives damaged by a
+//! re-drain on a different `--window` grid (CHANGELOG, Unreleased).
+//!
+//! Data objects are named `{window_start_ms}-{seq}` without the window end,
+//! so before the overlap refusal a drain / reconcile / follow on another
+//! `--window` over an archived range wrote over the other window's objects
+//! while that window's manifest kept claiming them. This command finds:
+//!
+//! - manifests whose windows overlap without being equal (another grid);
+//! - data objects whose key more than one of those windows could have
+//!   written (same window start), with each manifest's recorded ETag
+//!   against the object's current ETag (a mismatch = overwritten);
+//! - other objects those manifests claim that are missing or changed;
+//! - the bucket's versioning status, and how many versions each such key
+//!   has (with the version that still holds each manifest's recorded ETag).
+//!
+//! S3 reads only — `ListObjectsV2`, `GetObject` (manifests),
+//! `GetBucketVersioning`, `ListObjectVersions` — and no CloudWatch call.
+//! Exit 0 when clean, 4 ([`crate::cli::EXIT_AUDIT_FINDINGS`]) when anything
+//! was found, 1 on errors.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result};
+use s4logs_core::layout::{MANIFEST_SEG, data_group_prefix, norm_prefix};
+use s4logs_drain::{
+    GroupSelector, Manifest, Window, format_window_len, parse_manifest_key_log_group,
+    parse_manifest_key_window,
+};
+use serde::Serialize;
+
+use crate::aws;
+use crate::cli::{AuditArchiveArgs, AuditFindings, GlobalArgs, ReportOutput, UsageError};
+use crate::timearg::fmt_ts;
+
+/// One manifest key under the scanned prefix.
+#[derive(Debug, Clone)]
+struct ManifestRef {
+    key: String,
+    window: Window,
+}
+
+/// Current object (from `ListObjectsV2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjectInfo {
+    pub etag: String,
+    pub size: i64,
+}
+
+/// One version of a key (from `ListObjectVersions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VersionInfo {
+    pub version_id: String,
+    /// Normalized (no quotes); empty for delete markers.
+    pub etag: String,
+    pub is_latest: bool,
+    pub delete_marker: bool,
+}
+
+/// What one manifest says about one data key, against the bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimStatus {
+    /// The object's current ETag is the one this manifest recorded.
+    Current,
+    /// The object exists with another ETag: this manifest's data at this
+    /// key was overwritten.
+    Overwritten,
+    /// The object is gone.
+    Missing,
+    /// The manifest recorded no ETag, or could not be read.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Claim {
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub recorded_etag: Option<String>,
+    pub status: ClaimStatus,
+    /// Version id that still holds `recorded_etag` (versioned buckets).
+    pub recoverable_version_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyAudit {
+    pub key: String,
+    pub current_etag: Option<String>,
+    /// Manifest windows that start where this key's name starts (the
+    /// windows that could have written it) — or, for `changed_objects`, the
+    /// manifests that claim it.
+    pub claims: Vec<Claim>,
+    /// Versions of the key, delete markers included; `None` when versions
+    /// were not listed (bucket never versioned).
+    pub versions: Option<usize>,
+}
+
+/// A connected set of overlapping manifest windows with more than one
+/// extent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverlapCluster {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// window length (ms) → number of manifests of that length.
+    pub windows_by_length_ms: BTreeMap<i64, usize>,
+    /// Every pair of manifest windows in the cluster that overlap without
+    /// being equal: `[[start, end], [start, end]]`.
+    pub overlapping_pairs: Vec<[[i64; 2]; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupAudit {
+    pub account: String,
+    pub log_group: String,
+    pub manifests: usize,
+    pub unreadable_manifests: Vec<String>,
+    pub overlap_clusters: Vec<OverlapCluster>,
+    /// Keys more than one window could have written (same window start).
+    pub multi_window_keys: Vec<KeyAudit>,
+    /// Other objects claimed by manifests in an overlap cluster that are
+    /// missing or whose ETag no longer matches.
+    pub changed_objects: Vec<KeyAudit>,
+}
+
+impl GroupAudit {
+    fn affected(&self) -> bool {
+        !self.overlap_clusters.is_empty()
+            || self.multi_window_keys.iter().any(key_damaged)
+            || !self.changed_objects.is_empty()
+    }
+}
+
+fn key_damaged(k: &KeyAudit) -> bool {
+    k.claims
+        .iter()
+        .any(|c| matches!(c.status, ClaimStatus::Overwritten | ClaimStatus::Missing))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuditReport {
+    pub bucket: String,
+    pub prefix: String,
+    /// `Enabled`, `Suspended`, `NeverEnabled` or `Unknown (...)`.
+    pub versioning: String,
+    pub groups_scanned: usize,
+    pub groups: Vec<GroupAudit>,
+}
+
+impl AuditReport {
+    fn affected_groups(&self) -> impl Iterator<Item = &GroupAudit> {
+        self.groups.iter().filter(|g| g.affected())
+    }
+}
+
+fn norm_etag(e: &str) -> String {
+    e.trim().trim_matches('"').to_owned()
+}
+
+/// Window start encoded in a data object basename (`{start}-…jsonl.zst`).
+fn key_window_start(key: &str) -> Option<i64> {
+    let base = key.rsplit('/').next()?;
+    base.split_once('-')?.0.parse().ok()
+}
+
+/// Overlap clusters (sort + sweep, like the retention gate): connected sets
+/// of windows that overlap, kept when they hold more than one extent.
+pub fn overlap_clusters(windows: &[Window]) -> Vec<OverlapCluster> {
+    let mut ws: Vec<Window> = windows.to_vec();
+    ws.sort_unstable();
+    ws.dedup();
+    let mut out = Vec::new();
+    let mut cluster: Vec<Window> = Vec::new();
+    let mut max_end = i64::MIN;
+    let flush = |cluster: &mut Vec<Window>, out: &mut Vec<OverlapCluster>| {
+        if cluster.len() > 1 {
+            let mut by_len = BTreeMap::new();
+            for w in cluster.iter() {
+                *by_len.entry(w.end_ms - w.start_ms).or_insert(0) += 1;
+            }
+            let mut pairs = Vec::new();
+            for (i, a) in cluster.iter().enumerate() {
+                for b in &cluster[i + 1..] {
+                    if a.start_ms < b.end_ms && b.start_ms < a.end_ms && a != b {
+                        pairs.push([[a.start_ms, a.end_ms], [b.start_ms, b.end_ms]]);
+                    }
+                }
+            }
+            out.push(OverlapCluster {
+                start_ms: cluster.iter().map(|w| w.start_ms).min().unwrap_or(0),
+                end_ms: cluster.iter().map(|w| w.end_ms).max().unwrap_or(0),
+                windows_by_length_ms: by_len,
+                overlapping_pairs: pairs,
+            });
+        }
+        cluster.clear();
+    };
+    for w in ws {
+        if !cluster.is_empty() && w.start_ms >= max_end {
+            flush(&mut cluster, &mut out);
+        }
+        max_end = if cluster.is_empty() {
+            w.end_ms
+        } else {
+            max_end.max(w.end_ms)
+        };
+        cluster.push(w);
+    }
+    flush(&mut cluster, &mut out);
+    out
+}
+
+/// Inputs of one group's analysis (everything already read from S3).
+pub struct GroupInputs<'a> {
+    pub account: &'a str,
+    pub log_group: &'a str,
+    /// Every manifest window of the group with its decoded manifest (`None`
+    /// = not fetched because outside any overlap cluster, or unreadable).
+    pub manifests: &'a [(Window, Option<Manifest>)],
+    pub unreadable_manifests: Vec<String>,
+    /// Current data objects of the group, by full key.
+    pub objects: &'a BTreeMap<String, ObjectInfo>,
+    /// Versions by full key; `None` = versions not listed.
+    pub versions: Option<&'a BTreeMap<String, Vec<VersionInfo>>>,
+}
+
+fn claim(
+    window: Window,
+    recorded: Option<String>,
+    current: Option<&ObjectInfo>,
+    versions: Option<&Vec<VersionInfo>>,
+) -> Claim {
+    let status = match (&recorded, current) {
+        (None, _) => ClaimStatus::Unknown,
+        (Some(_), None) => ClaimStatus::Missing,
+        (Some(r), Some(cur)) if *r == cur.etag => ClaimStatus::Current,
+        (Some(_), Some(_)) => ClaimStatus::Overwritten,
+    };
+    let recoverable_version_id = match (&status, &recorded, versions) {
+        (ClaimStatus::Overwritten | ClaimStatus::Missing, Some(r), Some(vs)) => vs
+            .iter()
+            .find(|v| !v.delete_marker && v.etag == *r)
+            .map(|v| v.version_id.clone()),
+        _ => None,
+    };
+    Claim {
+        window_start_ms: window.start_ms,
+        window_end_ms: window.end_ms,
+        recorded_etag: recorded,
+        status,
+        recoverable_version_id,
+    }
+}
+
+/// Pure analysis of one group (unit-tested).
+pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
+    let windows: Vec<Window> = inp.manifests.iter().map(|(w, _)| *w).collect();
+    let clusters = overlap_clusters(&windows);
+    let in_cluster = |w: &Window| {
+        clusters
+            .iter()
+            .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms)
+    };
+
+    // key → (window → recorded etag) for manifests in a cluster.
+    let mut claimed: BTreeMap<String, BTreeMap<Window, Option<String>>> = BTreeMap::new();
+    for (w, m) in inp.manifests {
+        if !in_cluster(w) {
+            continue;
+        }
+        if let Some(m) = m {
+            for o in &m.objects {
+                claimed
+                    .entry(o.data_key.clone())
+                    .or_default()
+                    .insert(*w, o.etag.as_deref().map(norm_etag));
+            }
+        }
+    }
+
+    // Window starts shared by manifests of different extents.
+    let mut by_start: BTreeMap<i64, BTreeSet<Window>> = BTreeMap::new();
+    for w in &windows {
+        by_start.entry(w.start_ms).or_default().insert(*w);
+    }
+    let shared: BTreeMap<i64, BTreeSet<Window>> = by_start
+        .into_iter()
+        .filter(|(_, ws)| ws.len() > 1)
+        .collect();
+
+    let versions_of = |key: &str| inp.versions.and_then(|v| v.get(key));
+    let mut multi_window_keys = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut candidate_keys: BTreeSet<String> = inp.objects.keys().cloned().collect();
+    candidate_keys.extend(claimed.keys().cloned());
+    for key in &candidate_keys {
+        let Some(start) = key_window_start(key) else {
+            continue;
+        };
+        let Some(ws) = shared.get(&start) else {
+            continue;
+        };
+        let current = inp.objects.get(key);
+        let claims = ws
+            .iter()
+            .map(|w| {
+                // A window that could have written the key but whose manifest
+                // does not list it (or recorded no ETag) is `Unknown`.
+                let recorded = claimed.get(key).and_then(|c| c.get(w)).cloned().flatten();
+                claim(*w, recorded, current, versions_of(key))
+            })
+            .collect();
+        multi_window_keys.push(KeyAudit {
+            key: key.clone(),
+            current_etag: current.map(|o| o.etag.clone()),
+            claims,
+            versions: inp.versions.map(|v| v.get(key).map_or(0, Vec::len)),
+        });
+        seen.insert(key.clone());
+    }
+
+    let mut changed_objects = Vec::new();
+    for (key, by_window) in &claimed {
+        if seen.contains(key) {
+            continue;
+        }
+        let current = inp.objects.get(key);
+        let claims: Vec<Claim> = by_window
+            .iter()
+            .map(|(w, r)| claim(*w, r.clone(), current, versions_of(key)))
+            .collect();
+        if claims
+            .iter()
+            .any(|c| matches!(c.status, ClaimStatus::Overwritten | ClaimStatus::Missing))
+        {
+            changed_objects.push(KeyAudit {
+                key: key.clone(),
+                current_etag: current.map(|o| o.etag.clone()),
+                claims,
+                versions: inp.versions.map(|v| v.get(key).map_or(0, Vec::len)),
+            });
+        }
+    }
+
+    GroupAudit {
+        account: inp.account.to_owned(),
+        log_group: inp.log_group.to_owned(),
+        manifests: inp.manifests.len(),
+        unreadable_manifests: inp.unreadable_manifests,
+        overlap_clusters: clusters,
+        multi_window_keys,
+        changed_objects,
+    }
+}
+
+/// `copy-source` for `aws s3api copy-object`: bucket/key URL-encoded (the
+/// layout's sanitized log group names contain `%`), plus the version id.
+pub fn copy_source(bucket: &str, key: &str, version_id: &str) -> String {
+    let mut enc = String::with_capacity(key.len());
+    for b in key.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                enc.push(b as char);
+            }
+            _ => enc.push_str(&format!("%{b:02X}")),
+        }
+    }
+    format!("{bucket}/{enc}?versionId={version_id}")
+}
+
+/// Human rendering (pure; unit-tested).
+pub fn report_lines(r: &AuditReport) -> Vec<String> {
+    let mut l = vec![
+        format!(
+            "Archive audit: s3://{}/{} ({} log group(s) with manifests)",
+            r.bucket, r.prefix, r.groups_scanned
+        ),
+        format!("  bucket versioning: {}", r.versioning),
+    ];
+    let affected: Vec<&GroupAudit> = r.affected_groups().collect();
+    if affected.is_empty() {
+        l.push("  clean: no overlapping manifest windows and no overwritten objects".to_owned());
+        return l;
+    }
+    let mut overwritten = 0usize;
+    let mut recoverable = 0usize;
+    for g in &affected {
+        l.push(format!(
+            "Log group {:?} (account {}): {} manifest(s)",
+            g.log_group, g.account, g.manifests
+        ));
+        if !g.overlap_clusters.is_empty() {
+            l.push(format!(
+                "  OVERLAPPING MANIFEST WINDOWS (different --window grids): {} range(s)",
+                g.overlap_clusters.len()
+            ));
+            for c in &g.overlap_clusters {
+                let lens: Vec<String> = c
+                    .windows_by_length_ms
+                    .iter()
+                    .rev()
+                    .map(|(len, n)| format!("{n} x {}", format_window_len(*len)))
+                    .collect();
+                l.push(format!(
+                    "    {} .. {}: {} ({} overlapping pair(s))",
+                    fmt_ts(c.start_ms),
+                    fmt_ts(c.end_ms),
+                    lens.join(", "),
+                    c.overlapping_pairs.len()
+                ));
+            }
+        }
+        let render = |title: &str, keys: &[KeyAudit], l: &mut Vec<String>| {
+            if keys.is_empty() {
+                return;
+            }
+            l.push(format!("  {title}: {}", keys.len()));
+            for k in keys {
+                let versions = k
+                    .versions
+                    .map_or(String::new(), |n| format!(", {n} version(s)"));
+                l.push(format!(
+                    "    {} (current etag {}{versions})",
+                    k.key,
+                    k.current_etag.as_deref().unwrap_or("-")
+                ));
+                for c in &k.claims {
+                    let status = match c.status {
+                        ClaimStatus::Current => "current".to_owned(),
+                        ClaimStatus::Overwritten => "OVERWRITTEN".to_owned(),
+                        ClaimStatus::Missing => "MISSING".to_owned(),
+                        ClaimStatus::Unknown => "not listed / no etag".to_owned(),
+                    };
+                    let rec = match (&c.status, &c.recoverable_version_id) {
+                        (ClaimStatus::Overwritten | ClaimStatus::Missing, Some(v)) => {
+                            format!(
+                                " — recoverable: aws s3api copy-object --bucket {} --key '{}' \
+                                 --copy-source '{}'",
+                                r.bucket,
+                                k.key,
+                                copy_source(&r.bucket, &k.key, v)
+                            )
+                        }
+                        (ClaimStatus::Overwritten | ClaimStatus::Missing, None) => {
+                            if k.versions.is_some() {
+                                " — no version with that etag: not recoverable from S3".to_owned()
+                            } else {
+                                " — bucket not versioned: not recoverable from S3".to_owned()
+                            }
+                        }
+                        _ => String::new(),
+                    };
+                    l.push(format!(
+                        "      window {} .. {} ({}): etag {} {status}{rec}",
+                        fmt_ts(c.window_start_ms),
+                        fmt_ts(c.window_end_ms),
+                        format_window_len(c.window_end_ms - c.window_start_ms),
+                        c.recorded_etag.as_deref().unwrap_or("-"),
+                    ));
+                }
+            }
+        };
+        render(
+            "OBJECTS MORE THAN ONE WINDOW COULD HAVE WRITTEN",
+            &g.multi_window_keys,
+            &mut l,
+        );
+        render(
+            "OTHER MISSING/CHANGED OBJECTS of overlapping manifests",
+            &g.changed_objects,
+            &mut l,
+        );
+        for k in g.multi_window_keys.iter().chain(&g.changed_objects) {
+            for c in &k.claims {
+                if matches!(c.status, ClaimStatus::Overwritten | ClaimStatus::Missing) {
+                    overwritten += 1;
+                    if c.recoverable_version_id.is_some() {
+                        recoverable += 1;
+                    }
+                }
+            }
+        }
+        if !g.unreadable_manifests.is_empty() {
+            l.push(format!(
+                "  unreadable manifests: {}",
+                g.unreadable_manifests.join(", ")
+            ));
+        }
+    }
+    l.push(format!(
+        "Summary: {} affected log group(s); {} manifest claim(s) overwritten or missing, \
+         {} recoverable from an older object version",
+        affected.len(),
+        overwritten,
+        recoverable
+    ));
+    l.push(
+        "  Until resolved, do not shorten CloudWatch retention for these groups (no \
+         --apply-retention): CloudWatch may hold the only copy. Recovery: \
+         docs/archive-overwrite-recovery.md"
+            .to_owned(),
+    );
+    l
+}
+
+// ---------------------------------------------------------------------------
+// S3 wiring
+// ---------------------------------------------------------------------------
+
+async fn list_keys(
+    s3: &aws_sdk_s3::Client,
+    bucket: &str,
+    prefix: &str,
+) -> Result<BTreeMap<String, ObjectInfo>> {
+    let mut out = BTreeMap::new();
+    let mut token: Option<String> = None;
+    loop {
+        let resp = s3
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(prefix)
+            .set_continuation_token(token.clone())
+            .send()
+            .await
+            .with_context(|| format!("ListObjectsV2 s3://{bucket}/{prefix}"))?;
+        for o in resp.contents() {
+            if let Some(k) = o.key() {
+                out.insert(
+                    k.to_owned(),
+                    ObjectInfo {
+                        etag: norm_etag(o.e_tag().unwrap_or_default()),
+                        size: o.size().unwrap_or(0),
+                    },
+                );
+            }
+        }
+        token = resp.next_continuation_token().map(str::to_owned);
+        if token.is_none() || resp.is_truncated() != Some(true) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+async fn list_versions(
+    s3: &aws_sdk_s3::Client,
+    bucket: &str,
+    prefix: &str,
+) -> Result<BTreeMap<String, Vec<VersionInfo>>> {
+    let mut out: BTreeMap<String, Vec<VersionInfo>> = BTreeMap::new();
+    let mut key_marker: Option<String> = None;
+    let mut vid_marker: Option<String> = None;
+    loop {
+        let resp = s3
+            .list_object_versions()
+            .bucket(bucket)
+            .prefix(prefix)
+            .set_key_marker(key_marker.clone())
+            .set_version_id_marker(vid_marker.clone())
+            .send()
+            .await
+            .with_context(|| format!("ListObjectVersions s3://{bucket}/{prefix}"))?;
+        for v in resp.versions() {
+            if let Some(k) = v.key() {
+                out.entry(k.to_owned()).or_default().push(VersionInfo {
+                    version_id: v.version_id().unwrap_or("null").to_owned(),
+                    etag: norm_etag(v.e_tag().unwrap_or_default()),
+                    is_latest: v.is_latest().unwrap_or(false),
+                    delete_marker: false,
+                });
+            }
+        }
+        for d in resp.delete_markers() {
+            if let Some(k) = d.key() {
+                out.entry(k.to_owned()).or_default().push(VersionInfo {
+                    version_id: d.version_id().unwrap_or("null").to_owned(),
+                    etag: String::new(),
+                    is_latest: d.is_latest().unwrap_or(false),
+                    delete_marker: true,
+                });
+            }
+        }
+        if resp.is_truncated() != Some(true) {
+            break;
+        }
+        key_marker = resp.next_key_marker().map(str::to_owned);
+        vid_marker = resp.next_version_id_marker().map(str::to_owned);
+        if key_marker.is_none() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// `Enabled` / `Suspended` / `NeverEnabled` / `Unknown (…)`; versions are
+/// listed unless the bucket was never versioned.
+async fn versioning_status(s3: &aws_sdk_s3::Client, bucket: &str) -> (String, bool) {
+    match s3.get_bucket_versioning().bucket(bucket).send().await {
+        Ok(v) => match v.status() {
+            Some(s) => (s.as_str().to_owned(), true),
+            None => ("NeverEnabled".to_owned(), false),
+        },
+        Err(e) => (
+            format!(
+                "Unknown (GetBucketVersioning failed: {}; versions are listed anyway)",
+                aws_sdk_s3::error::DisplayErrorContext(&e)
+            ),
+            true,
+        ),
+    }
+}
+
+pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
+    let bucket = global.require_bucket()?;
+    let selector = match &args.log_group {
+        Some(p) => GroupSelector::parse(p).map_err(|e| UsageError(format!("{e:#}")))?,
+        None => GroupSelector::All,
+    };
+    let clients = aws::load(global).await;
+    let s3 = clients.s3();
+    let root = norm_prefix(&global.prefix);
+    let manifest_root = match &global.account {
+        Some(a) => format!("{root}{MANIFEST_SEG}/account={a}/"),
+        None => format!("{root}{MANIFEST_SEG}/"),
+    };
+    let (versioning, list_versions_too) = versioning_status(&s3, &bucket).await;
+
+    // (account, group) → manifest refs.
+    let mut groups: BTreeMap<(String, String), Vec<ManifestRef>> = BTreeMap::new();
+    for key in list_keys(&s3, &bucket, &manifest_root).await?.into_keys() {
+        let Some(window) = parse_manifest_key_window(&key) else {
+            continue;
+        };
+        let Some(log_group) = parse_manifest_key_log_group(&key) else {
+            continue;
+        };
+        let Some(account) = key
+            .split('/')
+            .find_map(|s| s.strip_prefix("account="))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !selector.matches(&log_group) {
+            continue;
+        }
+        groups
+            .entry((account, log_group))
+            .or_default()
+            .push(ManifestRef { key, window });
+    }
+
+    let mut report = AuditReport {
+        bucket: bucket.clone(),
+        prefix: global.prefix.clone(),
+        versioning,
+        groups_scanned: groups.len(),
+        groups: Vec::new(),
+    };
+    for ((account, log_group), refs) in &groups {
+        let windows: Vec<Window> = refs.iter().map(|r| r.window).collect();
+        let clusters = overlap_clusters(&windows);
+        if clusters.is_empty() {
+            continue; // clean group: no GETs, no data listing
+        }
+        let in_cluster = |w: &Window| {
+            clusters
+                .iter()
+                .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms)
+        };
+        let mut manifests = Vec::with_capacity(refs.len());
+        let mut unreadable = Vec::new();
+        for r in refs {
+            if !in_cluster(&r.window) {
+                manifests.push((r.window, None));
+                continue;
+            }
+            let body = s3
+                .get_object()
+                .bucket(&bucket)
+                .key(&r.key)
+                .send()
+                .await
+                .with_context(|| format!("GetObject s3://{bucket}/{}", r.key))?
+                .body
+                .collect()
+                .await
+                .with_context(|| format!("reading s3://{bucket}/{}", r.key))?
+                .into_bytes();
+            match Manifest::from_json_bytes(&body) {
+                Ok(m) => manifests.push((r.window, Some(m))),
+                Err(_) => {
+                    unreadable.push(r.key.clone());
+                    manifests.push((r.window, None));
+                }
+            }
+        }
+        let data_prefix = data_group_prefix(&global.prefix, account, log_group);
+        let objects = list_keys(&s3, &bucket, &data_prefix).await?;
+        let versions = if list_versions_too {
+            Some(list_versions(&s3, &bucket, &data_prefix).await?)
+        } else {
+            None
+        };
+        report.groups.push(analyze_group(GroupInputs {
+            account,
+            log_group,
+            manifests: &manifests,
+            unreadable_manifests: unreadable,
+            objects: &objects,
+            versions: versions.as_ref(),
+        }));
+    }
+
+    match args.output {
+        ReportOutput::Table => {
+            for line in report_lines(&report) {
+                println!("{line}");
+            }
+        }
+        ReportOutput::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).context("encoding audit JSON")?
+            );
+        }
+    }
+    let affected = report.affected_groups().count();
+    if affected > 0 {
+        return Err(AuditFindings(format!(
+            "{affected} log group(s) have overlapping manifest windows or overwritten objects"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use s4logs_drain::{DRAIN_VERSION, MANIFEST_VERSION, ManifestObject};
+
+    const D: i64 = 1_717_545_600_000; // 2024-06-05T00:00:00Z
+    const H: i64 = 3_600_000;
+    const DAY: i64 = 24 * H;
+    const PFX: &str = "s4logs/data/account=1/loggroup=%2Fg/dt=2024-06-05/";
+
+    fn w(s: i64, e: i64) -> Window {
+        Window {
+            start_ms: s,
+            end_ms: e,
+        }
+    }
+
+    fn key(start: i64, seq: u32) -> String {
+        format!("{PFX}{start}-{seq:06}.jsonl.zst")
+    }
+
+    fn manifest(win: Window, objs: &[(String, &str)]) -> Manifest {
+        Manifest {
+            version: MANIFEST_VERSION,
+            account: "1".into(),
+            log_group: "/g".into(),
+            window_start_ms: win.start_ms,
+            window_end_ms: win.end_ms,
+            objects: objs
+                .iter()
+                .map(|(k, e)| ManifestObject {
+                    data_key: k.clone(),
+                    etag: Some(format!("\"{e}\"")),
+                    crc32c: 0,
+                    body_len: 1,
+                    raw_bytes: None,
+                    storage_class: None,
+                    record_count: 1,
+                    min_ts: win.start_ms,
+                    max_ts: win.start_ms,
+                })
+                .collect(),
+            record_count: objs.len() as u64,
+            completed_at_ms: 0,
+            drain_version: DRAIN_VERSION.into(),
+            reconciled_at_ms: None,
+            reconciled_added: None,
+        }
+    }
+
+    fn obj(etag: &str) -> ObjectInfo {
+        ObjectInfo {
+            etag: etag.into(),
+            size: 1,
+        }
+    }
+
+    fn run(
+        manifests: &[(Window, Option<Manifest>)],
+        objects: &BTreeMap<String, ObjectInfo>,
+        versions: Option<&BTreeMap<String, Vec<VersionInfo>>>,
+    ) -> GroupAudit {
+        analyze_group(GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests,
+            unreadable_manifests: Vec::new(),
+            objects,
+            versions,
+        })
+    }
+
+    #[test]
+    fn clean_single_grid_has_no_findings() {
+        let ms = vec![
+            (
+                w(D, D + H),
+                Some(manifest(w(D, D + H), &[(key(D, 0), "a")])),
+            ),
+            (
+                w(D + H, D + 2 * H),
+                Some(manifest(w(D + H, D + 2 * H), &[(key(D + H, 0), "b")])),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D, 0), obj("a")), (key(D + H, 0), obj("b"))]);
+        let g = run(&ms, &objects, None);
+        assert!(!g.affected(), "{g:?}");
+    }
+
+    #[test]
+    fn daily_then_hourly_redrain_is_reported_overwritten_and_recoverable() {
+        // The repro: 24h window wrote D-000000 (etag "day"); a 1h re-drain of
+        // [D, D+2h) wrote D-000000 again (etag "h0") and D+1h-000000.
+        let day = w(D, D + DAY);
+        let ms = vec![
+            (day, Some(manifest(day, &[(key(D, 0), "day")]))),
+            (
+                w(D, D + H),
+                Some(manifest(w(D, D + H), &[(key(D, 0), "h0")])),
+            ),
+            (
+                w(D + H, D + 2 * H),
+                Some(manifest(w(D + H, D + 2 * H), &[(key(D + H, 0), "h1")])),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D, 0), obj("h0")), (key(D + H, 0), obj("h1"))]);
+        let versions = BTreeMap::from([(
+            key(D, 0),
+            vec![
+                VersionInfo {
+                    version_id: "v2".into(),
+                    etag: "h0".into(),
+                    is_latest: true,
+                    delete_marker: false,
+                },
+                VersionInfo {
+                    version_id: "v1".into(),
+                    etag: "day".into(),
+                    is_latest: false,
+                    delete_marker: false,
+                },
+            ],
+        )]);
+
+        let g = run(&ms, &objects, None);
+        assert!(g.affected());
+        assert_eq!(g.overlap_clusters.len(), 1);
+        let c = &g.overlap_clusters[0];
+        assert_eq!((c.start_ms, c.end_ms), (D, D + DAY));
+        assert_eq!(c.windows_by_length_ms, BTreeMap::from([(H, 2), (DAY, 1)]));
+        assert_eq!(c.overlapping_pairs.len(), 2);
+        assert_eq!(g.multi_window_keys.len(), 1, "only D-000000 shares a start");
+        let k = &g.multi_window_keys[0];
+        assert_eq!(k.key, key(D, 0));
+        let statuses: Vec<_> = k.claims.iter().map(|c| c.status.clone()).collect();
+        // Claims are ordered by window: [D, D+1h) then [D, D+24h).
+        assert_eq!(
+            statuses,
+            vec![ClaimStatus::Current, ClaimStatus::Overwritten]
+        );
+        assert_eq!(k.versions, None);
+        let text = report_lines(&AuditReport {
+            bucket: "b".into(),
+            prefix: "s4logs".into(),
+            versioning: "NeverEnabled".into(),
+            groups_scanned: 1,
+            groups: vec![g],
+        })
+        .join("\n");
+        assert!(text.contains("OVERLAPPING MANIFEST WINDOWS"), "{text}");
+        assert!(text.contains("1 x 24h, 2 x 1h"), "{text}");
+        assert!(
+            text.contains("OVERWRITTEN — bucket not versioned: not recoverable"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 manifest claim(s) overwritten or missing, 0 recoverable"),
+            "{text}"
+        );
+
+        let g = run(&ms, &objects, Some(&versions));
+        let k = &g.multi_window_keys[0];
+        assert_eq!(k.versions, Some(2));
+        assert_eq!(k.claims[1].recoverable_version_id.as_deref(), Some("v1"));
+        let text = report_lines(&AuditReport {
+            bucket: "b".into(),
+            prefix: "s4logs".into(),
+            versioning: "Enabled".into(),
+            groups_scanned: 1,
+            groups: vec![g],
+        })
+        .join("\n");
+        assert!(
+            text.contains(
+                "--copy-source 'b/s4logs/data/account%3D1/loggroup%3D%252Fg/dt%3D2024-06-05/\
+                 1717545600000-000000.jsonl.zst?versionId=v1'"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("1 recoverable"), "{text}");
+    }
+
+    #[test]
+    fn overlap_without_shared_start_reports_cluster_and_missing_objects() {
+        // [D, D+24h) and [D+1h, D+2h): no shared start (no overwrite by
+        // name) but still another grid; a claimed object that vanished is
+        // reported.
+        let day = w(D, D + DAY);
+        let ms = vec![
+            (day, Some(manifest(day, &[(key(D, 0), "day")]))),
+            (
+                w(D + H, D + 2 * H),
+                Some(manifest(w(D + H, D + 2 * H), &[(key(D + H, 0), "h1")])),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D + H, 0), obj("h1"))]);
+        let g = run(&ms, &objects, None);
+        assert_eq!(g.overlap_clusters.len(), 1);
+        assert!(g.multi_window_keys.is_empty());
+        assert_eq!(g.changed_objects.len(), 1);
+        assert_eq!(g.changed_objects[0].claims[0].status, ClaimStatus::Missing);
+    }
+
+    #[test]
+    fn identical_rewrite_is_current_for_both_windows() {
+        let day = w(D, D + DAY);
+        let ms = vec![
+            (day, Some(manifest(day, &[(key(D, 0), "same")]))),
+            (
+                w(D, D + H),
+                Some(manifest(w(D, D + H), &[(key(D, 0), "same")])),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D, 0), obj("same"))]);
+        let g = run(&ms, &objects, None);
+        assert_eq!(g.multi_window_keys.len(), 1);
+        assert!(!key_damaged(&g.multi_window_keys[0]));
+        assert!(g.affected(), "the overlap itself is still a finding");
+    }
+
+    #[test]
+    fn clusters_ignore_equal_duplicates_and_touching_windows() {
+        assert!(overlap_clusters(&[w(D, D + H), w(D, D + H), w(D + H, D + 2 * H)]).is_empty());
+        let c = overlap_clusters(&[
+            w(D, D + 3 * H),
+            w(D + H, D + 2 * H),
+            w(D + 5 * H, D + 6 * H),
+        ]);
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].start_ms, c[0].end_ms), (D, D + 3 * H));
+    }
+
+    #[test]
+    fn key_start_and_copy_source_encoding() {
+        assert_eq!(key_window_start(&key(D, 7)), Some(D));
+        assert_eq!(
+            key_window_start("p/data/a/dt=x/1717545600000-r010000.jsonl.zst"),
+            Some(D),
+            "reconcile-appended objects share the window start too"
+        );
+        assert_eq!(key_window_start("p/data/a/garbage"), None);
+        assert_eq!(
+            copy_source("bkt", "s4logs/data/account=1/loggroup=%2Fg/x y.zst", "V1"),
+            "bkt/s4logs/data/account%3D1/loggroup%3D%252Fg/x%20y.zst?versionId=V1"
+        );
+    }
+}
