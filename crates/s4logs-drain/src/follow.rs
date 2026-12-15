@@ -653,7 +653,8 @@ impl FollowJob {
         }
 
         // Reconcile sweep (DESIGN.md §15.1 item 3).
-        if sweep_due(last_sweep, now, self.opts.reconcile_every_ms) {
+        let sweep_ran_now = sweep_due(last_sweep, now, self.opts.reconcile_every_ms);
+        if sweep_ran_now {
             // Re-arm regardless of outcome: a persistently failing sweep
             // must not turn every subsequent tick into a full re-page.
             self.last_sweep_ms = Some(now);
@@ -698,6 +699,17 @@ impl FollowJob {
             }
         }
 
+        for ((n, src), r) in &self.refused {
+            if *src == RefusalSource::Sweep && !sweep_ran_now {
+                tracing::warn!(
+                    log_group = %n,
+                    attempts = r.attempts,
+                    reason = %r.reason,
+                    "follow: reconcile sweep refusal unresolved (overlapping --window grid); \
+                     it is cleared only by restarting follow after the archive is repaired"
+                );
+            }
+        }
         // Readiness and the per-tick count come from the unresolved refusal
         // state itself: one per selected group, however many operations of
         // the group were refused or are backing off.

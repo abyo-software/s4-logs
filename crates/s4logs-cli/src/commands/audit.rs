@@ -156,6 +156,9 @@ pub struct InventoryObject {
     pub body_len: u64,
     pub crc32c: u32,
     pub storage_class: Option<String>,
+    /// The claim is `overwritten` or `missing`: the object must be restored
+    /// from `claim.recoverable_version_id` if this manifest is kept.
+    pub needs_restore: bool,
     pub claim: Claim,
 }
 
@@ -417,12 +420,22 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
                         body_len: o.body_len,
                         crc32c: o.crc32c,
                         storage_class: o.storage_class.clone(),
+                        needs_restore: false,
                         claim: claim(*w, recorded, current, versions_of(&o.data_key)),
                     }
                 })
                 .collect(),
         })
         .collect::<Vec<ManifestInventory>>();
+    let mut manifest_inventory = manifest_inventory;
+    for inv in &mut manifest_inventory {
+        for o in &mut inv.objects {
+            o.needs_restore = matches!(
+                o.claim.status,
+                ClaimStatus::Overwritten | ClaimStatus::Missing
+            );
+        }
+    }
 
     let mut repair_blockers = Vec::new();
     if !inp.versioning_enabled {
@@ -440,7 +453,20 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         Some(k) => {
             // The kept grid must fully cover every damaged range, or there is
             // no complete copy to keep.
-            for c in &clusters {
+            // Damaged ranges: the overlap clusters plus every manifest with an
+            // overwritten or missing claim (its overwriting manifest may be
+            // gone, leaving no cluster).
+            let mut ranges: Vec<(i64, i64)> =
+                clusters.iter().map(|c| (c.start_ms, c.end_ms)).collect();
+            for inv in &manifest_inventory {
+                if inv.objects.iter().any(|o| o.needs_restore) {
+                    ranges.push((inv.window_start_ms, inv.window_end_ms));
+                }
+            }
+            for c in ranges
+                .iter()
+                .map(|&(start_ms, end_ms)| Window { start_ms, end_ms })
+            {
                 let kept: Vec<Window> = windows
                     .iter()
                     .filter(|w| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms && on_grid(w, k))
@@ -858,20 +884,25 @@ async fn list_versions(
 
 /// `Enabled` / `Suspended` / `NeverEnabled` / `Unknown (…)`; versions are
 /// listed unless the bucket was never versioned.
-async fn versioning_status(s3: &aws_sdk_s3::Client, bucket: &str) -> (String, bool) {
-    match s3.get_bucket_versioning().bucket(bucket).send().await {
-        Ok(v) => match v.status() {
-            Some(s) => (s.as_str().to_owned(), true),
-            None => ("NeverEnabled".to_owned(), false),
-        },
-        Err(e) => (
-            format!(
-                "Unknown (GetBucketVersioning failed: {}; versions are listed anyway)",
+/// A failure is an error (exit 1): an audit without the versioning status
+/// is incomplete and must not report clean.
+async fn versioning_status(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<(String, bool)> {
+    let v = s3
+        .get_bucket_versioning()
+        .bucket(bucket)
+        .send()
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "GetBucketVersioning s3://{bucket} failed (s3:GetBucketVersioning is \
+                 required): {}",
                 aws_sdk_s3::error::DisplayErrorContext(&e)
-            ),
-            true,
-        ),
-    }
+            )
+        })?;
+    Ok(match v.status() {
+        Some(s) => (s.as_str().to_owned(), true),
+        None => ("NeverEnabled".to_owned(), false),
+    })
 }
 
 pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
@@ -887,7 +918,7 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
         Some(a) => format!("{root}{MANIFEST_SEG}/account={a}/"),
         None => format!("{root}{MANIFEST_SEG}/"),
     };
-    let (versioning, list_versions_too) = versioning_status(&s3, &bucket).await;
+    let (versioning, list_versions_too) = versioning_status(&s3, &bucket).await?;
 
     // (account, group) → manifest refs.
     let mut groups: BTreeMap<(String, String), Vec<ManifestRef>> = BTreeMap::new();
@@ -1504,6 +1535,31 @@ mod tests {
         assert_eq!(grid, vec![Some(true), Some(false)], "24h kept, 1h off-grid");
         assert!(g.repair_blockers.is_empty(), "{:?}", g.repair_blockers);
         assert!(g.manifest_inventory.iter().all(|m| m.in_overlap));
+        assert!(g.manifest_inventory[0].objects[0].needs_restore);
+
+        // Codex R8 High: the overwriting grid's manifest is gone (no
+        // cluster), yet the damaged daily manifest needs a restore and a
+        // wrong --keep-window must still be blocked.
+        let lone = vec![ms[0].clone()];
+        let g1 = analyze_group(GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests: &lone,
+            unreadable_manifests: Vec::new(),
+            objects: &objects,
+            versions: Some(&versions),
+            keep_window_ms: Some(H),
+            versioning_enabled: true,
+        });
+        assert!(g1.overlap_clusters.is_empty());
+        assert!(g1.manifest_inventory[0].objects[0].needs_restore);
+        assert!(
+            g1.repair_blockers
+                .iter()
+                .any(|b| b.contains("does not cover the whole damaged range")),
+            "{:?}",
+            g1.repair_blockers
+        );
 
         // Codex R7 High: a kept grid that does not cover the damaged range
         // (here 30m: no manifest of that grid exists) blocks the repair.

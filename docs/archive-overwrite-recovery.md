@@ -21,7 +21,8 @@ s4logs audit-archive --bucket my-archive-bucket --log-group /app/api --output js
 
 It needs only S3 read permissions (`s3:ListBucket`, `s3:GetObject`,
 `s3:GetBucketVersioning`, `s3:ListBucketVersions`). Exit 0 means clean;
-exit 4 means it found something. It reads every manifest (one GET each) and
+exit 4 means it found something. It needs `s3:GetBucketVersioning` (exit 1 without it). It reads every
+manifest (one GET each) and
 compares each recorded ETag with the object's current ETag. A manifest it
 cannot read, or one that recorded no ETag, is reported as a finding and
 never counts as clean. For each affected group it reports:
@@ -70,9 +71,10 @@ windows both grids share) and every object it claims, with `body_len`,
 `crc32c`, `storage_class` and the `version_id` that holds the recorded
 bytes.
 
-1. **Restore the kept grid.** For every object of a manifest with
-   `in_overlap: true` and `on_kept_grid: true` whose claim is `overwritten`
-   or `missing`, with `recoverable_version_id` `V`:
+1. **Restore the kept grid.** For every object with `needs_restore: true`
+   in a manifest with `on_kept_grid: true` (whether or not `in_overlap`:
+   the manifest that overwrote it may be gone), with the claim's
+   `recoverable_version_id` `V`:
    ```bash
    aws s3api get-object --bucket B --key "K" --version-id "V" restored.obj
    aws s3api put-object --bucket B --key "K" --body restored.obj \

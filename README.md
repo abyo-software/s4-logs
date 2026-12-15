@@ -680,7 +680,9 @@ drain or reconcile attempt) and `s4logs_follow_groups_refused` (groups
 currently refused; while it is non-zero `/ready` is 503. A refused drain is
 retried after 2, 4, 8 … intervals, at most 1 h apart unless `--interval` is
 longer; a refused reconcile sweep is retried at the next due sweep
-(`--reconcile-every`) once its back-off has expired). A ready-to-import Grafana dashboard ships in
+(`--reconcile-every`) once its back-off has expired, and its refusal stays,
+logged every tick, until follow is restarted after the archive is repaired:
+a later sweep covers a later range and proves nothing about the conflict). A ready-to-import Grafana dashboard ships in
 [`contrib/grafana/`](contrib/grafana/).
 
 ## Development
