@@ -80,7 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ReconcileError::overlap_refusal`.
   - a drain whose windows overlap manifests of another window size is
     refused on any grid, including the original one, and the retention gate
-    refuses when its required windows touch such manifests: after
+    refuses while the group has any such manifests, whatever the cutoff
+    (`RetentionPlan::conflicting_windows`): after
     upgrading, a `drain --apply-retention` job covering a damaged range
     exits 3 and no longer calls `PutRetentionPolicy` until the archive is
     repaired. A

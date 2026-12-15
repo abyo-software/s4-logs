@@ -425,7 +425,16 @@ fn retention_lines(plan: &RetentionPlan, apply_requested: bool) -> Vec<String> {
         plan.required_windows.len(),
         plan.missing_windows.len()
     ));
-    if !plan.allowed() {
+    if !plan.conflicting_windows.is_empty() {
+        lines.push(format!(
+            "  REFUSED (fail-closed): nothing changed. {} manifest window(s) of this group \
+             overlap manifests of another --window grid, so archived data may have been \
+             overwritten. Run s4logs audit-archive --log-group {:?} \
+             (docs/archive-overwrite-recovery.md).",
+            plan.conflicting_windows.len(),
+            plan.log_group
+        ));
+    } else if !plan.allowed() {
         lines.push(
             "  REFUSED (fail-closed): nothing changed. Drain these windows first:".to_owned(),
         );
@@ -592,6 +601,7 @@ mod tests {
                 end_ms: DAY0,
             }],
             missing_windows: missing,
+            conflicting_windows: Vec::new(),
             applied,
         }
     }
@@ -752,6 +762,23 @@ mod tests {
             msg.contains("1 refused (overlapping --window grid): /b"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn retention_refusal_for_conflicting_grids_points_to_audit() {
+        let mut p = plan(vec![], false);
+        p.conflicting_windows = vec![Window {
+            start_ms: DAY0,
+            end_ms: DAY0 + HOUR,
+        }];
+        assert!(!p.allowed());
+        let text = retention_lines(&p, true).join("\n");
+        assert!(
+            text.contains("overlap manifests of another --window grid"),
+            "{text}"
+        );
+        assert!(text.contains("audit-archive"), "{text}");
+        assert!(!text.contains("Drain these windows first"), "{text}");
     }
 
     #[test]

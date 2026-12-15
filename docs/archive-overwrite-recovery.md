@@ -43,8 +43,9 @@ Until the group is clean, **do not shorten its CloudWatch retention** (no
 `--apply-retention`, no manual change). CloudWatch may hold the only
 remaining copy. The 1.4.0 drain refuses (exit 3) when a window it would
 drain overlaps manifests of another window size, and the retention gate
-refuses when a window it requires touches them. So a retention job that
-covers the damaged range stops on its own after the upgrade. **It does not catch every damaged
+refuses while the group has any such overlapping manifests, whatever the
+cutoff. So retention jobs for the group stop on their own after the
+upgrade. **It does not catch every damaged
 group.** If the overwriting run failed before it wrote its manifest, or its
 manifest was removed later, the original manifest looks valid, the drain
 skips it and the retention gate can pass. Run `audit-archive` on every

@@ -285,13 +285,18 @@ pub struct GroupInputs<'a> {
 fn claim(
     window: Window,
     recorded: Option<String>,
+    recorded_len: Option<u64>,
     current: Option<&ObjectInfo>,
     versions: Option<&Vec<VersionInfo>>,
 ) -> Claim {
+    // Current only when both the ETag and the size match the manifest.
+    let size_ok = |cur: &ObjectInfo| {
+        recorded_len.is_none_or(|l| u64::try_from(cur.size).is_ok_and(|s| s == l))
+    };
     let status = match (&recorded, current) {
         (None, _) => ClaimStatus::Unknown,
         (Some(_), None) => ClaimStatus::Missing,
-        (Some(r), Some(cur)) if *r == cur.etag => ClaimStatus::Current,
+        (Some(r), Some(cur)) if *r == cur.etag && size_ok(cur) => ClaimStatus::Current,
         (Some(_), Some(_)) => ClaimStatus::Overwritten,
     };
     let version_id = match (&recorded, versions) {
@@ -324,9 +329,11 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
     let mut claimed: BTreeMap<String, BTreeMap<Window, Option<String>>> = BTreeMap::new();
     // Every manifest's recorded ETags are checked: an overwrite stays
     // visible after the other grid's manifests were removed.
+    let mut claimed_len: BTreeMap<(String, Window), u64> = BTreeMap::new();
     for (w, m) in inp.manifests {
         if let Some(m) = m {
             for o in &m.objects {
+                claimed_len.insert((o.data_key.clone(), *w), o.body_len);
                 claimed.entry(o.data_key.clone()).or_default().insert(
                     *w,
                     o.etag.as_deref().map(norm_etag).filter(|e| !e.is_empty()),
@@ -364,7 +371,8 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
                 // A window that could have written the key but whose manifest
                 // does not list it (or recorded no ETag) is `Unknown`.
                 let recorded = claimed.get(key).and_then(|c| c.get(w)).cloned().flatten();
-                claim(*w, recorded, current, versions_of(key))
+                let len = claimed_len.get(&(key.clone(), *w)).copied();
+                claim(*w, recorded, len, current, versions_of(key))
             })
             .collect();
         multi_window_keys.push(KeyAudit {
@@ -384,7 +392,10 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
         let current = inp.objects.get(key);
         let claims: Vec<Claim> = by_window
             .iter()
-            .map(|(w, r)| claim(*w, r.clone(), current, versions_of(key)))
+            .map(|(w, r)| {
+                let len = claimed_len.get(&(key.clone(), *w)).copied();
+                claim(*w, r.clone(), len, current, versions_of(key))
+            })
             .collect();
         // `Unknown` here = the manifest recorded no ETag: unverifiable, so
         // reported (never silently clean).
@@ -427,7 +438,13 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
                         crc32c: o.crc32c,
                         storage_class: o.storage_class.clone(),
                         needs_restore: false,
-                        claim: claim(*w, recorded, current, versions_of(&o.data_key)),
+                        claim: claim(
+                            *w,
+                            recorded,
+                            Some(o.body_len),
+                            current,
+                            versions_of(&o.data_key),
+                        ),
                     }
                 })
                 .collect(),
@@ -871,9 +888,13 @@ async fn list_versions(
             else {
                 return Err(bad());
             };
+            let etag = norm_etag(v.e_tag().unwrap_or_default());
+            if etag.is_empty() {
+                return Err(bad());
+            }
             out.entry(k.to_owned()).or_default().push(VersionInfo {
                 version_id: vid.to_owned(),
-                etag: norm_etag(v.e_tag().unwrap_or_default()),
+                etag,
                 is_latest: latest,
                 delete_marker: false,
             });
@@ -911,6 +932,16 @@ async fn list_versions(
                 "ListObjectVersions s3://{bucket}/{prefix}: truncated page without a next key marker"
             ),
             None => break,
+        }
+    }
+    // Exactly one latest entry per key, or the listing cannot be trusted
+    // (an all-false set could hide a latest delete marker).
+    for (k, vs) in &out {
+        if vs.iter().filter(|v| v.is_latest).count() != 1 {
+            anyhow::bail!(
+                "ListObjectVersions s3://{bucket}/{prefix}: key {k} does not have exactly one \
+                 latest version"
+            );
         }
     }
     Ok(out)
@@ -1719,6 +1750,26 @@ mod tests {
         assert_eq!(k.claims[0].status, ClaimStatus::Current);
         assert_eq!(k.claims[0].version_id.as_deref(), Some("v2"));
         assert_eq!(k.claims[1].version_id.as_deref(), Some("v1"));
+    }
+
+    #[test]
+    fn same_etag_but_other_size_is_not_current() {
+        // Codex R13 High: ETag alone is not enough.
+        let win = w(D, D + H);
+        let ms = vec![(win, Some(manifest(win, &[(key(D, 0), "a")])))];
+        let objects = BTreeMap::from([(
+            key(D, 0),
+            ObjectInfo {
+                etag: "a".into(),
+                size: 99,
+            },
+        )]);
+        let g = run(&ms, &objects, None);
+        assert!(g.affected());
+        assert_eq!(
+            g.changed_objects[0].claims[0].status,
+            ClaimStatus::Overwritten
+        );
     }
 
     #[test]

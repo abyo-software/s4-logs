@@ -45,13 +45,17 @@ pub struct RetentionPlan {
     pub required_windows: Vec<Window>,
     /// Required windows with no manifest — must be empty to proceed.
     pub missing_windows: Vec<Window>,
+    /// Manifest windows that overlap a manifest of another extent anywhere
+    /// in the group (another `--window` grid; data may have been
+    /// overwritten). Must be empty to proceed, whatever the cutoff.
+    pub conflicting_windows: Vec<Window>,
     pub applied: bool,
 }
 
 impl RetentionPlan {
     /// Fail-closed verdict: true only when every required window is covered.
     pub fn allowed(&self) -> bool {
-        self.missing_windows.is_empty()
+        self.missing_windows.is_empty() && self.conflicting_windows.is_empty()
     }
 }
 
@@ -156,15 +160,8 @@ pub async fn plan_retention(
     // Overlapping manifests anywhere in the group block the gate, also when
     // they are newer than the cutoff: once applied, the policy keeps
     // expiring events as they age into the damaged range.
-    for c in &conflicted {
-        if !missing_windows
-            .iter()
-            .any(|m| m.start_ms < c.end_ms && c.start_ms < m.end_ms)
-        {
-            missing_windows.push(*c);
-        }
-    }
     Ok(RetentionPlan {
+        conflicting_windows: conflicted,
         log_group: req.log_group.clone(),
         retention_days: req.retention_days,
         cutoff_ms,
