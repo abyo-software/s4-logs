@@ -287,7 +287,7 @@ struct SweepOutcome {
     /// Groups whose sweep was refused for an overlapping `--window` grid
     /// (not counted in `groups_failed`; fed into the refusal back-off).
     refused: Vec<(String, OverlapRefusal)>,
-    /// Groups whose sweep succeeded (clears their sweep refusal).
+    /// Groups whose sweep succeeded (informational; refusals are sticky).
     succeeded: Vec<String>,
     /// Groups left out because their sweep refusal is still backing off.
     backed_off: u64,

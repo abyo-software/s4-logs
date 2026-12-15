@@ -1,7 +1,7 @@
 # Recovering from a re-drain on a different `--window`
 
-Releases before 1.4.0 name data objects `{window_start_ms}-{seq}`, without
-the window end. Re-draining an archived range with another `--window`
+Data objects are named `{window_start_ms}-{seq}`, without the window end
+(1.4.0 keeps this layout and adds the guard). Re-draining an archived range with another `--window`
 (`drain`, `drain --reconcile`, `drain --follow`) whose windows start where an
 existing window starts wrote over that window's objects, while its manifest
 kept claiming them. The retention gate on the original `--window` still
@@ -83,9 +83,15 @@ bytes.
    `recoverable_version_id` `V`:
    ```bash
    aws s3api get-object --bucket B --key "K" --version-id "V" restored.obj
+   aws s3api head-object --bucket B --key "K" --version-id "V"   # settings
    aws s3api put-object --bucket B --key "K" --body restored.obj \
-     [--storage-class <storage_class>]
+     --storage-class <StorageClass> \
+     [--server-side-encryption aws:kms --ssekms-key-id <SSEKMSKeyId> \
+      --bucket-key-enabled]   # as head-object reported for V
    ```
+   Pass the storage class and encryption settings that `head-object`
+   reports for version `V`. Otherwise the restored object gets the bucket
+   defaults.
    This avoids `copy-object`, whose `--copy-source` must be URL-encoded
    (archive keys contain `%`). With SSE-C, add the `--sse-customer-*`
    parameters to both commands. Check that the restored object's length

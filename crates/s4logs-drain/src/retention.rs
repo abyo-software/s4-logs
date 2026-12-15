@@ -33,7 +33,7 @@ pub struct RetentionRequest {
     pub window_ms: i64,
 }
 
-/// Outcome of the gate. `allowed()` ⇔ no missing windows; `applied` is true
+/// Outcome of the gate. `allowed()` ⇔ no missing and no conflicting windows; `applied` is true
 /// only if `PutRetentionPolicy` was actually called.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetentionPlan {
@@ -53,7 +53,8 @@ pub struct RetentionPlan {
 }
 
 impl RetentionPlan {
-    /// Fail-closed verdict: true only when every required window is covered.
+    /// Fail-closed verdict: true only when every required window is covered
+    /// and the group has no conflicting (overlapping, unequal) manifests.
     pub fn allowed(&self) -> bool {
         self.missing_windows.is_empty() && self.conflicting_windows.is_empty()
     }

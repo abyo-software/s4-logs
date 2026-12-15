@@ -53,6 +53,8 @@ pub struct VersionInfo {
     pub version_id: String,
     /// Normalized (no quotes); empty for delete markers.
     pub etag: String,
+    /// Object size, bytes (0 for delete markers).
+    pub size: i64,
     pub is_latest: bool,
     pub delete_marker: bool,
 }
@@ -302,7 +304,11 @@ fn claim(
     let version_id = match (&recorded, versions) {
         (Some(r), Some(vs)) => vs
             .iter()
-            .find(|v| !v.delete_marker && v.etag == *r)
+            .find(|v| {
+                !v.delete_marker
+                    && v.etag == *r
+                    && recorded_len.is_none_or(|l| u64::try_from(v.size).is_ok_and(|s| s == l))
+            })
             .map(|v| v.version_id.clone()),
         _ => None,
     };
@@ -697,11 +703,9 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
                         }
                         (ClaimStatus::Overwritten | ClaimStatus::Missing, Some(v)) => {
                             format!(
-                                " — recoverable from version {v}: aws s3api get-object \
-                                 --bucket {b} --key '{k}' --version-id '{v}' restored.obj && \
-                                 aws s3api put-object --bucket {b} --key '{k}' --body restored.obj",
-                                b = r.bucket,
-                                k = k.key,
+                                " — recoverable from version {v} (restore with the version's \
+                                 storage class and encryption settings: \
+                                 docs/archive-overwrite-recovery.md)"
                             )
                         }
                         (ClaimStatus::Overwritten | ClaimStatus::Missing, None) => {
@@ -889,12 +893,16 @@ async fn list_versions(
                 return Err(bad());
             };
             let etag = norm_etag(v.e_tag().unwrap_or_default());
+            let Some(size) = v.size().filter(|s| *s >= 0) else {
+                return Err(bad());
+            };
             if etag.is_empty() {
                 return Err(bad());
             }
             out.entry(k.to_owned()).or_default().push(VersionInfo {
                 version_id: vid.to_owned(),
                 etag,
+                size,
                 is_latest: latest,
                 delete_marker: false,
             });
@@ -907,6 +915,7 @@ async fn list_versions(
             out.entry(k.to_owned()).or_default().push(VersionInfo {
                 version_id: vid.to_owned(),
                 etag: String::new(),
+                size: 0,
                 is_latest: latest,
                 delete_marker: true,
             });
@@ -949,6 +958,26 @@ async fn list_versions(
 
 /// `Enabled` / `Suspended` / `NeverEnabled` / `Unknown (…)`; versions are
 /// listed unless the bucket was never versioned.
+/// Cross-check (fail closed): every current object must have exactly one
+/// latest, non-delete version with the same ETag and size, or the version
+/// listing is incomplete or inconsistent.
+pub fn check_versions_match_current(
+    objects: &BTreeMap<String, ObjectInfo>,
+    versions: &BTreeMap<String, Vec<VersionInfo>>,
+) -> Result<()> {
+    for (k, o) in objects {
+        let ok = versions.get(k).is_some_and(|vs| {
+            vs.iter()
+                .filter(|v| v.is_latest)
+                .any(|v| !v.delete_marker && v.etag == o.etag && v.size == o.size)
+        });
+        if !ok {
+            anyhow::bail!("current object {k} has no matching latest version");
+        }
+    }
+    Ok(())
+}
+
 /// A failure is an error (exit 1): an audit without the versioning status
 /// is incomplete and must not report clean.
 async fn versioning_status(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<(String, bool)> {
@@ -1097,7 +1126,10 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
         let data_prefix = data_group_prefix(&global.prefix, account, log_group);
         let objects = list_keys(&s3, &bucket, &data_prefix).await?;
         let versions = if list_versions_too {
-            Some(list_versions(&s3, &bucket, &data_prefix).await?)
+            let vs = list_versions(&s3, &bucket, &data_prefix).await?;
+            check_versions_match_current(&objects, &vs)
+                .with_context(|| format!("ListObjectVersions s3://{bucket}/{data_prefix}"))?;
+            Some(vs)
         } else {
             None
         };
@@ -1268,12 +1300,14 @@ mod tests {
                 VersionInfo {
                     version_id: "v2".into(),
                     etag: "h0".into(),
+                    size: 1,
                     is_latest: true,
                     delete_marker: false,
                 },
                 VersionInfo {
                     version_id: "v1".into(),
                     etag: "day".into(),
+                    size: 1,
                     is_latest: false,
                     delete_marker: false,
                 },
@@ -1333,12 +1367,7 @@ mod tests {
         })
         .join("\n");
         assert!(
-            text.contains(&format!(
-                "recoverable from version v1: aws s3api get-object --bucket b --key '{k}' \
-                 --version-id 'v1' restored.obj && aws s3api put-object --bucket b --key '{k}' \
-                 --body restored.obj",
-                k = key(D, 0)
-            )),
+            text.contains("recoverable from version v1 (restore with the version's storage class"),
             "{text}"
         );
         assert!(text.contains("1 recoverable"), "{text}");
@@ -1456,6 +1485,7 @@ mod tests {
             vec![VersionInfo {
                 version_id: "v1".into(),
                 etag: "day".into(),
+                size: 1,
                 is_latest: false,
                 delete_marker: false,
             }],
@@ -1472,7 +1502,11 @@ mod tests {
                 deleted_manifest_keys: Vec::new(),
             })
             .join("\n");
-            assert_eq!(text.contains("put-object"), expect_cmd, "{status}: {text}");
+            assert_eq!(
+                text.contains("recoverable from version"),
+                expect_cmd,
+                "{status}: {text}"
+            );
             if !expect_cmd {
                 assert!(
                     text.contains("enable versioning before restoring"),
@@ -1586,6 +1620,7 @@ mod tests {
             vec![VersionInfo {
                 version_id: "v9".into(),
                 etag: "h1".into(),
+                size: 1,
                 is_latest: true,
                 delete_marker: false,
             }],
@@ -1623,12 +1658,14 @@ mod tests {
                 VersionInfo {
                     version_id: "v2".into(),
                     etag: "h0".into(),
+                    size: 1,
                     is_latest: true,
                     delete_marker: false,
                 },
                 VersionInfo {
                     version_id: "v1".into(),
                     etag: "day".into(),
+                    size: 1,
                     is_latest: false,
                     delete_marker: false,
                 },
@@ -1734,12 +1771,14 @@ mod tests {
                 VersionInfo {
                     version_id: "v2".into(),
                     etag: "h0".into(),
+                    size: 1,
                     is_latest: true,
                     delete_marker: false,
                 },
                 VersionInfo {
                     version_id: "v1".into(),
                     etag: "day".into(),
+                    size: 1,
                     is_latest: false,
                     delete_marker: false,
                 },
@@ -1769,6 +1808,55 @@ mod tests {
         assert_eq!(
             g.changed_objects[0].claims[0].status,
             ClaimStatus::Overwritten
+        );
+    }
+
+    #[test]
+    fn version_cross_check_and_size_matched_recovery() {
+        // Codex R14 High: versions must agree with the current listing, and
+        // a recovery version must match the recorded size too.
+        let cur = BTreeMap::from([(key(D, 0), obj("a"))]);
+        let good = BTreeMap::from([(
+            key(D, 0),
+            vec![VersionInfo {
+                version_id: "v1".into(),
+                etag: "a".into(),
+                size: 1,
+                is_latest: true,
+                delete_marker: false,
+            }],
+        )]);
+        assert!(check_versions_match_current(&cur, &good).is_ok());
+        assert!(check_versions_match_current(&cur, &BTreeMap::new()).is_err());
+        let wrong_size = BTreeMap::from([(
+            key(D, 0),
+            vec![VersionInfo {
+                size: 7,
+                ..good[&key(D, 0)][0].clone()
+            }],
+        )]);
+        assert!(check_versions_match_current(&cur, &wrong_size).is_err());
+
+        let day = w(D, D + DAY);
+        let ms = vec![(day, Some(manifest(day, &[(key(D, 0), "day")])))];
+        let objects = BTreeMap::from([(key(D, 0), obj("h0"))]);
+        let vs = BTreeMap::from([(
+            key(D, 0),
+            vec![VersionInfo {
+                version_id: "old".into(),
+                etag: "day".into(),
+                size: 5,
+                is_latest: false,
+                delete_marker: false,
+            }],
+        )]);
+        let g = run(&ms, &objects, Some(&vs));
+        let c = &g.manifest_inventory[0].objects[0].claim;
+        assert_eq!(c.recoverable_version_id, None, "size 5 != body_len 1");
+        assert!(
+            g.repair_blockers
+                .iter()
+                .any(|b| b.contains("no object version"))
         );
     }
 
