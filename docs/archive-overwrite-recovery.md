@@ -17,7 +17,10 @@ s4logs audit-archive --bucket my-archive-bucket --log-group /app/api --output js
 
 It needs only S3 read permissions (`s3:ListBucket`, `s3:GetObject`,
 `s3:GetBucketVersioning`, `s3:ListBucketVersions`). Exit 0 means clean;
-exit 4 means it found something. For each affected group it reports:
+exit 4 means it found something. It reads every manifest (one GET each) and
+compares each recorded ETag with the object's current ETag. A manifest it
+cannot read, or one that recorded no ETag, is reported as a finding and
+never counts as clean. For each affected group it reports:
 
 - the ranges where manifests of different window sizes overlap;
 - each data object that more than one window could have written, with every
@@ -32,6 +35,13 @@ remaining copy. The 1.4.0 drain refuses such a group on every `--window`
 (exit 3), so its retention job stops on its own after the upgrade.
 
 ## 2. Repair on a versioned bucket
+
+Bucket versioning must be **Enabled** while you repair. On a *Suspended*
+bucket, a PUT replaces the current `null` version, which permanently
+destroys the bytes that are there now. Re-enable versioning first
+(`aws s3api put-bucket-versioning --versioning-configuration
+Status=Enabled`). `audit-archive` prints a restore command only when
+versioning is Enabled.
 
 Choose the window size you keep for the range: normally the one your jobs
 keep using. In the steps below, `K` is an object that the kept window's
@@ -53,20 +63,26 @@ is the version the report printed for it.
    manifests do not claim (and those objects' sidecars). They duplicate
    the kept window's data. Copy them to a backup prefix first if you want
    to keep them.
-4. Run `s4logs audit-archive --verify-all`. It reads every manifest and must
-   report clean. Without `--verify-all`, an object that is still overwritten
-   is not reported once the overlapping manifests are gone.
+4. Run `s4logs audit-archive` again. It must report clean (exit 0).
 
 ## 3. Without versioning
 
 **Overwritten objects cannot be recovered from S3.** The only other copy is
 in CloudWatch, and only while its retention still covers the range. While
-it does, remove the other window size's manifests and objects (step 3), then
-re-page the range on the kept window with
-`s4logs drain --reconcile --window <kept> --from … --to …`. Reconcile appends
-the events missing from the archive. This path has not been verified
-end to end. Check the result with `s4logs restore` before you shorten
-retention. Once CloudWatch has expired the events, they are lost.
+it does:
+
+1. Copy every manifest, data object and sidecar of the affected range (both
+   window sizes) to a backup prefix, then delete them from the archive.
+   Do not try to repair the kept manifest with `--reconcile`: it still
+   records the overwritten object's size and ETag.
+2. Drain the range again from CloudWatch with the kept window, into a new
+   staging `--prefix` first:
+   `s4logs drain --prefix staging --window <kept> --from … --to …`.
+3. Check the staged data with `s4logs restore --prefix staging …`. Then
+   drain into the archive prefix the same way, and run `audit-archive`.
+
+This path has not been verified end to end. Once CloudWatch has expired the
+events, they are lost.
 
 Enabling versioning now protects the archive from here on. It does not bring
 back data that was already overwritten.

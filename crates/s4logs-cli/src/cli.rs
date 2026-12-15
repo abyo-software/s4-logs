@@ -449,19 +449,14 @@ pub enum ReportOutput {
 
 /// `s4logs audit-archive` — see [`Cmd::AuditArchive`]. `--account` (global)
 /// is optional here: without it every account under `--prefix` is checked.
+/// Every manifest is read (one GET each) and each recorded ETag compared
+/// with the data object's current ETag.
 #[derive(Debug, Args)]
 pub struct AuditArchiveArgs {
     /// Only these archived log groups — exact name or glob (globset syntax);
     /// default: every group with manifests under --prefix
     #[arg(long)]
     pub log_group: Option<String>,
-
-    /// Also GET every manifest and compare each recorded ETag with the data
-    /// object's current ETag (one GET per manifest). Without it only
-    /// manifests in an overlapping range are read — use it after a repair,
-    /// when the other grid's manifests are gone
-    #[arg(long)]
-    pub verify_all: bool,
 
     /// Output format
     #[arg(long, value_enum, default_value_t = ReportOutput::Table)]

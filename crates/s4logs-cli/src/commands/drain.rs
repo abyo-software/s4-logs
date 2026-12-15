@@ -312,14 +312,12 @@ fn refusal_lines(what: &str, r: &OverlapRefusal, prefix: &str) -> Vec<String> {
         .into_iter()
         .map(format_window_len)
         .collect();
-    let windows = lens
-        .iter()
-        .map(|l| format!("--window {l}"))
-        .collect::<Vec<_>>()
-        .join(" / ");
     lines.push("  next steps:".to_owned());
     lines.push(format!(
-        "    - re-run with the window this range was drained with: {windows}"
+        "    - re-run with the --window this range was drained with; the conflicting \
+         manifests are {} long (windows are cut at UTC day boundaries, so a shorter length \
+         can be a day-end remainder: check the --window of your earlier runs)",
+        lens.join(" / ")
     ));
     lines.push(format!(
         "    - or archive the new window size under a new --prefix (the existing archive \
@@ -669,7 +667,10 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("re-run with the window this range was drained with: --window 24h"),
+            text.contains(
+                "re-run with the --window this range was drained with; the conflicting \
+                 manifests are 24h long"
+            ),
             "{text}"
         );
         assert!(text.contains("new --prefix"), "{text}");
@@ -692,7 +693,7 @@ mod tests {
         let text = refusal_lines("Reconcile", &r, "p").join("\n");
         assert!(text.starts_with("Reconcile REFUSED"), "{text}");
         assert!(text.contains("... and 3 more"), "{text}");
-        assert!(text.contains("--window 2h"), "{text}");
+        assert!(text.contains("manifests are 2h long"), "{text}");
     }
 
     #[test]

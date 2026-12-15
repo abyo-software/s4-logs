@@ -127,6 +127,7 @@ impl GroupAudit {
         !self.overlap_clusters.is_empty()
             || self.multi_window_keys.iter().any(key_damaged)
             || !self.changed_objects.is_empty()
+            || !self.unreadable_manifests.is_empty()
     }
 }
 
@@ -221,9 +222,6 @@ pub struct GroupInputs<'a> {
     pub objects: &'a BTreeMap<String, ObjectInfo>,
     /// Versions by full key; `None` = versions not listed.
     pub versions: Option<&'a BTreeMap<String, Vec<VersionInfo>>>,
-    /// Compare every manifest's recorded ETags, not only manifests in an
-    /// overlap cluster (`--verify-all`).
-    pub verify_all: bool,
 }
 
 fn claim(
@@ -258,19 +256,12 @@ fn claim(
 pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
     let windows: Vec<Window> = inp.manifests.iter().map(|(w, _)| *w).collect();
     let clusters = overlap_clusters(&windows);
-    let in_cluster = |w: &Window| {
-        inp.verify_all
-            || clusters
-                .iter()
-                .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms)
-    };
 
     // key → (window → recorded etag) for manifests in a cluster.
     let mut claimed: BTreeMap<String, BTreeMap<Window, Option<String>>> = BTreeMap::new();
+    // Every manifest's recorded ETags are checked: an overwrite stays
+    // visible after the other grid's manifests were removed.
     for (w, m) in inp.manifests {
-        if !in_cluster(w) {
-            continue;
-        }
         if let Some(m) = m {
             for o in &m.objects {
                 claimed
@@ -332,10 +323,14 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
             .iter()
             .map(|(w, r)| claim(*w, r.clone(), current, versions_of(key)))
             .collect();
-        if claims
-            .iter()
-            .any(|c| matches!(c.status, ClaimStatus::Overwritten | ClaimStatus::Missing))
-        {
+        // `Unknown` here = the manifest recorded no ETag: unverifiable, so
+        // reported (never silently clean).
+        if claims.iter().any(|c| {
+            matches!(
+                c.status,
+                ClaimStatus::Overwritten | ClaimStatus::Missing | ClaimStatus::Unknown
+            )
+        }) {
             changed_objects.push(KeyAudit {
                 key: key.clone(),
                 current_etag: current.map(|o| o.etag.clone()),
@@ -417,9 +412,22 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
                         ClaimStatus::Current => "current".to_owned(),
                         ClaimStatus::Overwritten => "OVERWRITTEN".to_owned(),
                         ClaimStatus::Missing => "MISSING".to_owned(),
-                        ClaimStatus::Unknown => "not listed / no etag".to_owned(),
+                        ClaimStatus::Unknown => "UNVERIFIABLE (not listed by this manifest, \
+                                                 or no recorded etag)"
+                            .to_owned(),
                     };
                     let rec = match (&c.status, &c.recoverable_version_id) {
+                        (ClaimStatus::Overwritten | ClaimStatus::Missing, Some(v))
+                            if r.versioning != "Enabled" =>
+                        {
+                            format!(
+                                " — version {v} still holds it, but bucket versioning is {}: \
+                                 enable versioning before restoring (a PUT on a suspended \
+                                 bucket replaces the current null version); see \
+                                 docs/archive-overwrite-recovery.md",
+                                r.versioning
+                            )
+                        }
                         (ClaimStatus::Overwritten | ClaimStatus::Missing, Some(v)) => {
                             format!(
                                 " — recoverable from version {v}: aws s3api get-object \
@@ -454,7 +462,7 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
             &mut l,
         );
         render(
-            "OTHER MISSING/CHANGED OBJECTS of overlapping manifests",
+            "OTHER MISSING / CHANGED / UNVERIFIABLE OBJECTS claimed by manifests",
             &g.changed_objects,
             &mut l,
         );
@@ -470,7 +478,7 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
         }
         if !g.unreadable_manifests.is_empty() {
             l.push(format!(
-                "  unreadable manifests: {}",
+                "  UNREADABLE OR MISMATCHED MANIFESTS (not verified): {}",
                 g.unreadable_manifests.join(", ")
             ));
         }
@@ -522,12 +530,37 @@ async fn list_keys(
                 );
             }
         }
-        token = resp.next_continuation_token().map(str::to_owned);
-        if token.is_none() || resp.is_truncated() != Some(true) {
-            break;
+        let next = next_page_marker(
+            resp.next_continuation_token().map(str::to_owned),
+            resp.is_truncated() == Some(true),
+            token.as_deref(),
+        )
+        .with_context(|| format!("ListObjectsV2 s3://{bucket}/{prefix}"))?;
+        match next {
+            Some(t) => token = Some(t),
+            None => break,
         }
     }
     Ok(out)
+}
+
+/// Next page marker, fail-closed: follow every marker the server returns
+/// (whatever `IsTruncated` says); a truncated page without one, or a marker
+/// equal to the previous one, is an error (a partial listing could report a
+/// damaged archive as clean).
+fn next_page_marker(
+    next: Option<String>,
+    truncated: bool,
+    previous: Option<&str>,
+) -> Result<Option<String>> {
+    match next {
+        Some(t) if Some(t.as_str()) == previous => {
+            anyhow::bail!("listing returned the same page marker twice ({t:?})")
+        }
+        Some(t) if !t.is_empty() => Ok(Some(t)),
+        _ if truncated => anyhow::bail!("truncated listing page without a next marker"),
+        _ => Ok(None),
+    }
 }
 
 async fn list_versions(
@@ -571,11 +604,18 @@ async fn list_versions(
         if resp.is_truncated() != Some(true) {
             break;
         }
+        let prev = format!(
+            "{}\u{0}{}",
+            key_marker.as_deref().unwrap_or(""),
+            vid_marker.as_deref().unwrap_or("")
+        );
         key_marker = resp.next_key_marker().map(str::to_owned);
         vid_marker = resp.next_version_id_marker().map(str::to_owned);
-        if key_marker.is_none() {
-            break;
-        }
+        let next = key_marker
+            .as_ref()
+            .map(|k| format!("{k}\u{0}{}", vid_marker.as_deref().unwrap_or("")));
+        next_page_marker(next, true, Some(&prev))
+            .with_context(|| format!("ListObjectVersions s3://{bucket}/{prefix}"))?;
     }
     Ok(out)
 }
@@ -646,24 +686,9 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
         groups: Vec::new(),
     };
     for ((account, log_group), refs) in &groups {
-        let windows: Vec<Window> = refs.iter().map(|r| r.window).collect();
-        let clusters = overlap_clusters(&windows);
-        if clusters.is_empty() && !args.verify_all {
-            continue; // clean group: no GETs, no data listing
-        }
-        let in_cluster = |w: &Window| {
-            args.verify_all
-                || clusters
-                    .iter()
-                    .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms)
-        };
         let mut manifests = Vec::with_capacity(refs.len());
         let mut unreadable = Vec::new();
         for r in refs {
-            if !in_cluster(&r.window) {
-                manifests.push((r.window, None));
-                continue;
-            }
             let body = s3
                 .get_object()
                 .bucket(&bucket)
@@ -677,9 +702,20 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
                 .with_context(|| format!("reading s3://{bucket}/{}", r.key))?
                 .into_bytes();
             match Manifest::from_json_bytes(&body) {
-                Ok(m) => manifests.push((r.window, Some(m))),
-                Err(_) => {
-                    unreadable.push(r.key.clone());
+                Ok(m)
+                    if m.account == *account
+                        && m.log_group == *log_group
+                        && m.window_start_ms == r.window.start_ms
+                        && m.window_end_ms == r.window.end_ms =>
+                {
+                    manifests.push((r.window, Some(m)));
+                }
+                Ok(_) => {
+                    unreadable.push(format!("{} (contents do not match the key)", r.key));
+                    manifests.push((r.window, None));
+                }
+                Err(e) => {
+                    unreadable.push(format!("{} ({e})", r.key));
                     manifests.push((r.window, None));
                 }
             }
@@ -698,7 +734,6 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             unreadable_manifests: unreadable,
             objects: &objects,
             versions: versions.as_ref(),
-            verify_all: args.verify_all,
         }));
     }
 
@@ -795,7 +830,6 @@ mod tests {
             unreadable_manifests: Vec::new(),
             objects,
             versions,
-            verify_all: false,
         })
     }
 
@@ -973,26 +1007,89 @@ mod tests {
     }
 
     #[test]
-    fn verify_all_catches_an_overwrite_after_the_other_grid_was_removed() {
-        // Only the daily manifest is left, but its object still holds the
-        // hourly bytes: invisible without --verify-all (no overlap cluster).
+    fn overwrite_is_reported_after_the_other_grid_was_removed() {
+        // Codex R1 High: only the daily manifest is left, but its object still
+        // holds the hourly bytes. Every manifest's ETags are checked.
         let day = w(D, D + DAY);
         let ms = vec![(day, Some(manifest(day, &[(key(D, 0), "day")])))];
         let objects = BTreeMap::from([(key(D, 0), obj("h0"))]);
-        assert!(!run(&ms, &objects, None).affected());
-        let g = analyze_group(GroupInputs {
-            account: "1",
-            log_group: "/g",
-            manifests: &ms,
-            unreadable_manifests: Vec::new(),
-            objects: &objects,
-            versions: None,
-            verify_all: true,
-        });
+        let g = run(&ms, &objects, None);
         assert!(g.affected());
         assert_eq!(
             g.changed_objects[0].claims[0].status,
             ClaimStatus::Overwritten
         );
+    }
+
+    #[test]
+    fn missing_etag_and_unreadable_manifests_are_findings() {
+        // Codex R1 High: unverifiable claims and unreadable manifests must
+        // never yield a clean verdict.
+        let win = w(D, D + H);
+        let mut m = manifest(win, &[(key(D, 0), "a")]);
+        m.objects[0].etag = None;
+        let objects = BTreeMap::from([(key(D, 0), obj("a"))]);
+        let g = run(&[(win, Some(m))], &objects, None);
+        assert!(g.affected(), "{g:?}");
+        assert_eq!(g.changed_objects[0].claims[0].status, ClaimStatus::Unknown);
+
+        let g = analyze_group(GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests: &[(win, None)],
+            unreadable_manifests: vec!["k (bad json)".into()],
+            objects: &objects,
+            versions: None,
+        });
+        assert!(g.affected());
+    }
+
+    #[test]
+    fn restore_command_only_when_versioning_is_enabled() {
+        // Codex R1 High: a PUT on a Suspended bucket replaces the null version.
+        let day = w(D, D + DAY);
+        let ms = vec![(day, Some(manifest(day, &[(key(D, 0), "day")])))];
+        let objects = BTreeMap::from([(key(D, 0), obj("h0"))]);
+        let versions = BTreeMap::from([(
+            key(D, 0),
+            vec![VersionInfo {
+                version_id: "v1".into(),
+                etag: "day".into(),
+                is_latest: false,
+                delete_marker: false,
+            }],
+        )]);
+        for (status, expect_cmd) in [("Enabled", true), ("Suspended", false)] {
+            let g = run(&ms, &objects, Some(&versions));
+            let text = report_lines(&AuditReport {
+                bucket: "b".into(),
+                prefix: "s4logs".into(),
+                versioning: status.into(),
+                groups_scanned: 1,
+                groups: vec![g],
+            })
+            .join("\n");
+            assert_eq!(text.contains("put-object"), expect_cmd, "{status}: {text}");
+            if !expect_cmd {
+                assert!(
+                    text.contains("enable versioning before restoring"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_markers_fail_closed() {
+        // Codex R1 High: partial listings must not look complete.
+        assert_eq!(next_page_marker(None, false, None).unwrap(), None);
+        assert_eq!(
+            next_page_marker(Some("t2".into()), false, Some("t1")).unwrap(),
+            Some("t2".into()),
+            "a marker is followed even when IsTruncated is false/missing"
+        );
+        assert!(next_page_marker(None, true, Some("t1")).is_err());
+        assert!(next_page_marker(Some("t1".into()), true, Some("t1")).is_err());
+        assert!(next_page_marker(Some(String::new()), true, None).is_err());
     }
 }

@@ -655,8 +655,8 @@ the groups you actually drain):
 | 3 | `drain` / `drain --reconcile` refused before writing: a window overlaps already-drained windows of another `--window` (data objects are named by window start only, so the drain would overwrite archived data). The output lists the conflicting manifest windows; re-run with that `--window`, or use a new `--prefix`. `drain --follow` does not exit on a refusal: it backs the group off and keeps reporting it (see Observability) |
 | 4 | `audit-archive` found overlapping manifest windows or overwritten/missing data objects |
 
-`s4logs audit-archive [--log-group G] [--verify-all] [--output json]` is a
-read-only check (S3 `ListObjectsV2`, `GetObject` on manifests,
+`s4logs audit-archive [--log-group G] [--output json]` is a
+read-only check (S3 `ListObjectsV2`, `GetObject` on every manifest,
 `GetBucketVersioning`, `ListObjectVersions`; no CloudWatch, no writes) for
 archives damaged by a re-drain on another `--window` before 1.4.0. Recovery:
 [`docs/archive-overwrite-recovery.md`](docs/archive-overwrite-recovery.md).
