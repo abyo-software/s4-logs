@@ -221,6 +221,9 @@ pub struct GroupInputs<'a> {
     pub objects: &'a BTreeMap<String, ObjectInfo>,
     /// Versions by full key; `None` = versions not listed.
     pub versions: Option<&'a BTreeMap<String, Vec<VersionInfo>>>,
+    /// Compare every manifest's recorded ETags, not only manifests in an
+    /// overlap cluster (`--verify-all`).
+    pub verify_all: bool,
 }
 
 fn claim(
@@ -256,9 +259,10 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
     let windows: Vec<Window> = inp.manifests.iter().map(|(w, _)| *w).collect();
     let clusters = overlap_clusters(&windows);
     let in_cluster = |w: &Window| {
-        clusters
-            .iter()
-            .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms)
+        inp.verify_all
+            || clusters
+                .iter()
+                .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms)
     };
 
     // key → (window → recorded etag) for manifests in a cluster.
@@ -352,21 +356,6 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
     }
 }
 
-/// `copy-source` for `aws s3api copy-object`: bucket/key URL-encoded (the
-/// layout's sanitized log group names contain `%`), plus the version id.
-pub fn copy_source(bucket: &str, key: &str, version_id: &str) -> String {
-    let mut enc = String::with_capacity(key.len());
-    for b in key.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                enc.push(b as char);
-            }
-            _ => enc.push_str(&format!("%{b:02X}")),
-        }
-    }
-    format!("{bucket}/{enc}?versionId={version_id}")
-}
-
 /// Human rendering (pure; unit-tested).
 pub fn report_lines(r: &AuditReport) -> Vec<String> {
     let mut l = vec![
@@ -433,11 +422,11 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
                     let rec = match (&c.status, &c.recoverable_version_id) {
                         (ClaimStatus::Overwritten | ClaimStatus::Missing, Some(v)) => {
                             format!(
-                                " — recoverable: aws s3api copy-object --bucket {} --key '{}' \
-                                 --copy-source '{}'",
-                                r.bucket,
-                                k.key,
-                                copy_source(&r.bucket, &k.key, v)
+                                " — recoverable from version {v}: aws s3api get-object \
+                                 --bucket {b} --key '{k}' --version-id '{v}' restored.obj && \
+                                 aws s3api put-object --bucket {b} --key '{k}' --body restored.obj",
+                                b = r.bucket,
+                                k = k.key,
                             )
                         }
                         (ClaimStatus::Overwritten | ClaimStatus::Missing, None) => {
@@ -659,13 +648,14 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
     for ((account, log_group), refs) in &groups {
         let windows: Vec<Window> = refs.iter().map(|r| r.window).collect();
         let clusters = overlap_clusters(&windows);
-        if clusters.is_empty() {
+        if clusters.is_empty() && !args.verify_all {
             continue; // clean group: no GETs, no data listing
         }
         let in_cluster = |w: &Window| {
-            clusters
-                .iter()
-                .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms)
+            args.verify_all
+                || clusters
+                    .iter()
+                    .any(|c| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms)
         };
         let mut manifests = Vec::with_capacity(refs.len());
         let mut unreadable = Vec::new();
@@ -708,6 +698,7 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             unreadable_manifests: unreadable,
             objects: &objects,
             versions: versions.as_ref(),
+            verify_all: args.verify_all,
         }));
     }
 
@@ -804,6 +795,7 @@ mod tests {
             unreadable_manifests: Vec::new(),
             objects,
             versions,
+            verify_all: false,
         })
     }
 
@@ -908,10 +900,12 @@ mod tests {
         })
         .join("\n");
         assert!(
-            text.contains(
-                "--copy-source 'b/s4logs/data/account%3D1/loggroup%3D%252Fg/dt%3D2024-06-05/\
-                 1717545600000-000000.jsonl.zst?versionId=v1'"
-            ),
+            text.contains(&format!(
+                "recoverable from version v1: aws s3api get-object --bucket b --key '{k}' \
+                 --version-id 'v1' restored.obj && aws s3api put-object --bucket b --key '{k}' \
+                 --body restored.obj",
+                k = key(D, 0)
+            )),
             "{text}"
         );
         assert!(text.contains("1 recoverable"), "{text}");
@@ -968,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn key_start_and_copy_source_encoding() {
+    fn key_window_start_parses_base_and_reconcile_names() {
         assert_eq!(key_window_start(&key(D, 7)), Some(D));
         assert_eq!(
             key_window_start("p/data/a/dt=x/1717545600000-r010000.jsonl.zst"),
@@ -976,9 +970,29 @@ mod tests {
             "reconcile-appended objects share the window start too"
         );
         assert_eq!(key_window_start("p/data/a/garbage"), None);
+    }
+
+    #[test]
+    fn verify_all_catches_an_overwrite_after_the_other_grid_was_removed() {
+        // Only the daily manifest is left, but its object still holds the
+        // hourly bytes: invisible without --verify-all (no overlap cluster).
+        let day = w(D, D + DAY);
+        let ms = vec![(day, Some(manifest(day, &[(key(D, 0), "day")])))];
+        let objects = BTreeMap::from([(key(D, 0), obj("h0"))]);
+        assert!(!run(&ms, &objects, None).affected());
+        let g = analyze_group(GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests: &ms,
+            unreadable_manifests: Vec::new(),
+            objects: &objects,
+            versions: None,
+            verify_all: true,
+        });
+        assert!(g.affected());
         assert_eq!(
-            copy_source("bkt", "s4logs/data/account=1/loggroup=%2Fg/x y.zst", "V1"),
-            "bkt/s4logs/data/account%3D1/loggroup%3D%252Fg/x%20y.zst?versionId=V1"
+            g.changed_objects[0].claims[0].status,
+            ClaimStatus::Overwritten
         );
     }
 }

@@ -456,6 +456,13 @@ pub struct AuditArchiveArgs {
     #[arg(long)]
     pub log_group: Option<String>,
 
+    /// Also GET every manifest and compare each recorded ETag with the data
+    /// object's current ETag (one GET per manifest). Without it only
+    /// manifests in an overlapping range are read — use it after a repair,
+    /// when the other grid's manifests are gone
+    #[arg(long)]
+    pub verify_all: bool,
+
     /// Output format
     #[arg(long, value_enum, default_value_t = ReportOutput::Table)]
     pub output: ReportOutput,
