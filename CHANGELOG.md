@@ -68,6 +68,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the retention gate treats every window that touches a manifest
     overlapping another manifest of a different extent as not covered, so
     an archive damaged this way can no longer approve CloudWatch retention.
+  - the refusal names the conflicting manifest windows and the next steps
+    (re-run with that `--window`, or use a new `--prefix`), exits **3**
+    (one-shot `drain` / `--reconcile`; exit 1 still wins when another group
+    failed for another reason) and increments
+    `s4logs_drain_refused_total{reason="overlapping_window"}`. `--follow`
+    keeps running: the refused group is backed off (2, 4, 8 … intervals,
+    at most 1 h unless `--interval` is longer), every tick still logs it,
+    `/ready` stays 503 and `s4logs_follow_groups_refused` counts it.
+    Library: `DrainError::OverlappingWindow(OverlapRefusal)`,
+    `ReconcileError::overlap_refusal`.
+  - a group whose archive is already damaged this way is refused on
+    **every** grid, including the original one: after upgrading, its
+    regular `drain --apply-retention` job exits 3 and no longer calls
+    `PutRetentionPolicy` until the archive is repaired.
+  - new read-only `s4logs audit-archive` (exit 4 on findings) lists
+    overlapping manifest windows, the data objects more than one window
+    could have written with each manifest's recorded ETag against the
+    current one (`OVERWRITTEN` / `MISSING`), the bucket's versioning
+    status and each key's versions, and the version that still holds the
+    overwritten bytes. Recovery: `docs/archive-overwrite-recovery.md`.
+    Without bucket versioning, overwritten data cannot be recovered from S3.
+
+  Workaround for releases before the fix:
+  - Do not change `--window` for a log group already archived under the same bucket and `--prefix` (`drain`, `--reconcile`, `--follow`).
+  - If you ever did, stop `--apply-retention` (and any manual CloudWatch retention change) for that group until `audit-archive` is clean.
+  - Need a different window? Drain it under a new `--prefix`; the old archive stays readable with `--prefix <old>`.
+
   Not fixed: archives that already have overlapping manifests are not
   repaired (`s4logs report` shows them as `overlapping_windows`; their data
   objects may already have been overwritten). The guard is LIST-then-write,

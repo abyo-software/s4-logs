@@ -161,7 +161,8 @@ s4logs drain --log-group /aws/lambda/payments \
   --bucket my-archive-bucket --retention-days 7 --apply-retention
 
 # Whole-account sweeps: --log-group takes a glob, or use --all. Per-group
-# failures are reported and skipped; exit code 1 if any group failed.
+# failures are reported and skipped; exit code 1 if any group failed
+# (3 if every failure was an overlapping---window refusal, see Exit codes).
 s4logs drain --all --bucket my-archive-bucket --group-concurrency 2
 
 # Big backlogs: page each window's streams in parallel shards and watch
@@ -644,6 +645,22 @@ the groups you actually drain):
 | [`docs/iam-policy-gateway.json`](docs/iam-policy-gateway.json) | S3 Put/Get + prefix-scoped List; **optional** `logs:PutLogEvents` / `logs:CreateLogGroup` / `logs:CreateLogStream` (delete that statement if no route targets CloudWatch) | `s4logs serve` |
 | [`docs/iam-policy-restore.json`](docs/iam-policy-restore.json) | S3 Get + prefix-scoped List; `logs:PutLogEvents` / `logs:Create*` for `--to-log-group` | `s4logs restore` |
 
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success (`audit-archive`: archive clean) |
+| 1 | runtime error; for multi-group `drain`, at least one group failed |
+| 2 | usage error |
+| 3 | `drain` / `drain --reconcile` refused before writing: a window overlaps already-drained windows of another `--window` (data objects are named by window start only, so the drain would overwrite archived data). The output lists the conflicting manifest windows; re-run with that `--window`, or use a new `--prefix`. `drain --follow` does not exit on a refusal: it backs the group off and keeps reporting it (see Observability) |
+| 4 | `audit-archive` found overlapping manifest windows or overwritten/missing data objects |
+
+`s4logs audit-archive [--log-group G] [--verify-all] [--output json]` is a
+read-only check (S3 `ListObjectsV2`, `GetObject` on manifests,
+`GetBucketVersioning`, `ListObjectVersions`; no CloudWatch, no writes) for
+archives damaged by a re-drain on another `--window` before 1.4.0. Recovery:
+[`docs/archive-overwrite-recovery.md`](docs/archive-overwrite-recovery.md).
+
 ## Observability
 
 The gateway serves `/health` (unconditional 200), `/ready` (503 until the
@@ -654,7 +671,15 @@ flush did) and Prometheus `/metrics`: `s4logs_events_total{action=}`,
 WAL family (`s4logs_wal_appends_total`, `s4logs_wal_replayed_events_total`,
 `s4logs_wal_torn_lines_total`, `s4logs_wal_fsync_errors_total`,
 `s4logs_wal_dir_fsync_errors_total`). Logs via `tracing`
-(`--log-format json|pretty`). A ready-to-import Grafana dashboard ships in
+(`--log-format json|pretty`). `drain --follow --metrics-addr` additionally
+exports `s4logs_follow_ticks_total{result=}`,
+`s4logs_follow_reconcile_sweeps_total{result=}`,
+`s4logs_follow_last_success_unix`,
+`s4logs_drain_refused_total{reason="overlapping_window"}` (one per refused
+drain or reconcile attempt) and `s4logs_follow_groups_refused` (groups
+currently refused; while it is non-zero `/ready` is 503 and the group is
+retried after 2, 4, 8 … intervals, at most 1 h apart unless `--interval` is
+longer). A ready-to-import Grafana dashboard ships in
 [`contrib/grafana/`](contrib/grafana/).
 
 ## Development
