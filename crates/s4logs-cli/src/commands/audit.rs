@@ -1100,9 +1100,10 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
     let affected = report.affected_groups().count();
     if report.has_findings() {
         return Err(AuditFindings(format!(
-            "{affected} log group(s) have overlapping manifest windows or overwritten objects, \
-             {} unparseable manifest key(s)",
-            report.unparsed_manifest_keys.len()
+            "findings reported above: {affected} affected log group(s), {} unparseable \
+             manifest key(s), {} deleted manifest(s)",
+            report.unparsed_manifest_keys.len(),
+            report.deleted_manifest_keys.len()
         ))
         .into());
     }

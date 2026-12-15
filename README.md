@@ -653,7 +653,7 @@ the groups you actually drain):
 | 1 | runtime error; for multi-group `drain`, at least one group failed |
 | 2 | usage error |
 | 3 | `drain` / `drain --reconcile` refused before writing: a window overlaps already-drained windows of another `--window` (data objects are named by window start only: where windows share a start the drain would overwrite archived data; other overlaps would archive the same time twice). The output lists the conflicting manifest windows; re-run with that `--window`, or use a new `--prefix`. `drain --follow` does not exit on a refusal: it backs the group off and keeps reporting it (see Observability) |
-| 4 | `audit-archive` found something: overlapping manifest windows; overwritten or missing data objects; claims it cannot verify (no recorded ETag); unreadable, inconsistent or mismatched manifests; or keys under the manifest prefix that are not canonical manifest keys |
+| 4 | `audit-archive` found something: overlapping manifest windows; overwritten or missing data objects; claims it cannot verify (no recorded ETag); unreadable, inconsistent or mismatched manifests; keys under the manifest prefix that are not canonical manifest keys; or (versioned buckets) deleted manifests |
 
 `s4logs audit-archive [--log-group G] [--output json]` is a
 read-only check (S3 `ListObjectsV2`, `GetObject` on every manifest,
@@ -677,9 +677,11 @@ exports `s4logs_follow_ticks_total{result=}`,
 `s4logs_follow_last_success_unix`,
 `s4logs_drain_refused_total{reason="overlapping_window"}` (one per refused
 drain or reconcile attempt) and `s4logs_follow_groups_refused` (groups
-currently refused; while it is non-zero `/ready` is 503. A refused drain is
-retried after 2, 4, 8 … intervals, at most 1 h apart unless `--interval` is
-longer; a refused reconcile sweep is retried at the next due sweep
+currently refused; while it is non-zero `/ready` is 503 and follow does not
+apply retention to the group. A refused drain is retried after 2, 4, 8 …
+intervals, at most 1 h apart unless `--interval` is longer, and the refusal
+stays even if a retry succeeds, until follow is restarted after the archive
+is repaired; a refused reconcile sweep is retried at the next due sweep
 (`--reconcile-every`) once its back-off has expired, and its refusal stays,
 logged every tick, until follow is restarted after the archive is repaired:
 a later sweep covers a later range and proves nothing about the conflict). A ready-to-import Grafana dashboard ships in

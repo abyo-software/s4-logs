@@ -88,10 +88,9 @@ fn refusal_backoff_ms(interval_ms: i64, attempts: u32) -> i64 {
     interval.saturating_mul(1i64 << attempts.min(30)).min(cap)
 }
 
-/// Which operation was refused: a drain refusal is cleared by a later
-/// successful drain of the same (not advanced) range; a sweep refusal stays
-/// until follow restarts or the group is no longer selected (a later sweep
-/// covers a later range and proves nothing about the conflict).
+/// Which operation was refused. Both kinds stay until follow restarts or
+/// the group is no longer selected: a later success can mean only that the
+/// conflicting manifest was deleted, or that the sweep range moved on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RefusalSource {
     Drain,
@@ -568,13 +567,11 @@ impl FollowJob {
             );
             match job.run().await {
                 Ok(report) => {
-                    if self
-                        .refused
-                        .remove(&(name.clone(), RefusalSource::Drain))
-                        .is_some()
-                    {
-                        tracing::info!(log_group = %name, "follow: overlap refusal cleared");
-                    }
+                    // A successful retry does not clear a drain refusal: it can
+                    // succeed only because the conflicting manifest was
+                    // deleted, which proves nothing about the data. The state
+                    // (and the retention block) stays until follow restarts
+                    // after a verified repair (`audit-archive`).
                     // Monotonic by construction: drain_range required to > HWM.
                     self.hwm.insert(name.clone(), to);
                     rep.groups_ok += 1;
@@ -1720,6 +1717,54 @@ mod tests {
             "no PutRetentionPolicy while refused"
         );
         assert!(!rep.ok());
+    }
+
+    #[tokio::test]
+    async fn a_drain_refusal_stays_after_the_conflict_disappears() {
+        // Codex R11 High: refusal -> conflicting manifest deleted -> drain
+        // succeeds: the refusal and the retention block must stay.
+        let t0 = DAY0 + 2 * HOUR_MS;
+        let fx = Fx::new(t0, MockCw::default(), vec![group("/g/a", DAY0)]);
+        let day_key = manifest_key("s4logs", ACCT, "/g/a", DAY0, DAY0 + crate::window::DAY_MS);
+        fx.manifests
+            .put(
+                &day_key,
+                valid_manifest("/g/a", DAY0, DAY0 + crate::window::DAY_MS),
+            )
+            .await
+            .unwrap();
+        let mut opts = follow_opts(exact("/g/a"));
+        opts.retention_days = Some(1);
+        opts.apply_retention = true;
+        let mut job = fx.job(opts);
+        assert_eq!(job.tick().await.groups_refused, 1);
+        // Simulate the conflicting manifest being deleted.
+        let store = MemoryManifestStore::new();
+        for k in fx.manifests.list("").await.unwrap() {
+            if k != day_key {
+                store
+                    .put(&k, fx.manifests.get(&k).await.unwrap().unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut job2 = FollowJob::new(
+            fx.cw.clone(),
+            fx.sink.clone(),
+            Arc::new(store),
+            fx.sink.clone(),
+            job.opts.clone(),
+        )
+        .with_clock(move || t0 + 10 * 60_000);
+        job2.refused = job.refused.clone();
+        let rep = job2.tick().await;
+        assert_eq!(rep.groups_ok, 1, "the retry drains successfully");
+        assert_eq!(rep.groups_refused, 1, "the refusal stays");
+        assert!(!rep.ok());
+        assert!(
+            fx.cw.inner.retention_calls.lock().unwrap().is_empty(),
+            "no PutRetentionPolicy"
+        );
     }
 
     #[test]
