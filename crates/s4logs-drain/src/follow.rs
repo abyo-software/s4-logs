@@ -500,6 +500,14 @@ impl FollowJob {
                     "follow: group discovery failed; retrying next tick"
                 );
                 rep.discovery_failed = true;
+                // Unresolved refusals still count (and are logged) this tick.
+                let refused: std::collections::HashSet<&str> =
+                    self.refused.keys().map(|(n, _)| n.as_str()).collect();
+                rep.groups_refused = refused.len() as u64;
+                for ((n, _), r) in &self.refused {
+                    tracing::warn!(log_group = %n, reason = %r.reason,
+                        "follow: overlap refusal unresolved");
+                }
                 self.finish_tick(&rep);
                 return rep;
             }
@@ -614,6 +622,15 @@ impl FollowJob {
             && let Some(days) = self.opts.retention_days
         {
             for (name, info) in succeeded.iter().copied() {
+                // A group with any unresolved overlap refusal (e.g. a sticky
+                // sweep refusal) is suspect: never shorten its retention.
+                if self.refused.keys().any(|(n, _)| n == name) {
+                    tracing::warn!(
+                        log_group = %name,
+                        "follow: retention skipped: the group has an unresolved overlap refusal"
+                    );
+                    continue;
+                }
                 let req = RetentionRequest {
                     account: self.opts.template.account.clone(),
                     log_group: name.clone(),
@@ -1657,6 +1674,52 @@ mod tests {
             job.refused[&key].attempts, 2,
             "retried despite the earlier deadline"
         );
+    }
+
+    #[tokio::test]
+    async fn no_retention_for_a_group_with_an_unresolved_sweep_refusal() {
+        // Codex R10 High: sweep refusal, then the conflicting manifest is
+        // deleted, then a forward drain succeeds: retention must still not
+        // be applied while follow knows the archive is suspect.
+        let fx = Fx::new(
+            DAY0 + 2 * HOUR_MS,
+            MockCw::default(),
+            vec![group("/g/a", DAY0)],
+        );
+        let mut opts = follow_opts(exact("/g/a"));
+        opts.reconcile_every_ms = 2 * HOUR_MS;
+        opts.reconcile_depth_ms = 3 * HOUR_MS;
+        opts.retention_days = Some(1);
+        opts.apply_retention = true;
+        let mut job = fx.job(opts);
+        job.tick().await;
+        job.refused.insert(
+            ("/g/a".to_owned(), RefusalSource::Sweep),
+            Refused {
+                attempts: 1,
+                refused_at_ms: DAY0 + 2 * HOUR_MS,
+                next_retry_ms: DAY0 + 100 * HOUR_MS,
+                reason: OverlapRefusal {
+                    log_group: "/g/a".into(),
+                    window: crate::window::Window {
+                        start_ms: DAY0,
+                        end_ms: DAY0 + HOUR_MS,
+                    },
+                    refused_windows: 1,
+                    conflicts: Vec::new(),
+                },
+            },
+        );
+        let calls_before = fx.cw.inner.retention_calls.lock().unwrap().len();
+        fx.set_clock(DAY0 + 3 * HOUR_MS);
+        let rep = job.tick().await;
+        assert_eq!(rep.groups_ok, 1, "forward drain succeeds");
+        assert_eq!(
+            fx.cw.inner.retention_calls.lock().unwrap().len(),
+            calls_before,
+            "no PutRetentionPolicy while refused"
+        );
+        assert!(!rep.ok());
     }
 
     #[test]

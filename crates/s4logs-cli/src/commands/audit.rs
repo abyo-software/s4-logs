@@ -833,7 +833,8 @@ fn next_page_marker(
         Some(t) if Some(t.as_str()) == previous => {
             anyhow::bail!("listing returned the same page marker twice ({t:?})")
         }
-        Some(t) if !t.is_empty() => Ok(Some(t)),
+        Some(t) if t.is_empty() => anyhow::bail!("listing returned an empty page marker"),
+        Some(t) => Ok(Some(t)),
         _ if truncated => anyhow::bail!("truncated listing page without a next marker"),
         _ => Ok(None),
     }
@@ -892,10 +893,13 @@ async fn list_versions(
                     );
                 }
             }
-            _ if truncated => anyhow::bail!(
-                "ListObjectVersions s3://{bucket}/{prefix}: truncated page without a next marker"
+            Some(_) => {
+                anyhow::bail!("ListObjectVersions s3://{bucket}/{prefix}: empty next key marker")
+            }
+            None if truncated || vid_marker.is_some() => anyhow::bail!(
+                "ListObjectVersions s3://{bucket}/{prefix}: truncated page without a next key marker"
             ),
-            _ => break,
+            None => break,
         }
     }
     Ok(out)
@@ -976,6 +980,9 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             .into_iter()
             .filter(|(_, vs)| vs.iter().any(|v| v.is_latest && v.delete_marker))
             .map(|(k, _)| k)
+            // In scope only: a deleted key of an unselected group is not this
+            // audit's finding.
+            .filter(|k| parse_manifest_key_log_group(k).is_none_or(|g| selector.matches(&g)))
             .collect()
     } else {
         Vec::new()
@@ -1052,7 +1059,7 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
         } else {
             None
         };
-        report.groups.push(analyze_group(GroupInputs {
+        let mut g = analyze_group(GroupInputs {
             account,
             log_group,
             manifests: &manifests,
@@ -1061,7 +1068,20 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             versions: versions.as_ref(),
             keep_window_ms: args.keep_window,
             versioning_enabled: report.versioning == "Enabled",
-        }));
+        });
+        let group_prefix =
+            s4logs_core::layout::manifest_group_prefix(&global.prefix, account, log_group);
+        let deleted = report
+            .deleted_manifest_keys
+            .iter()
+            .filter(|k| k.starts_with(&group_prefix))
+            .count();
+        if deleted > 0 {
+            g.repair_blockers.push(format!(
+                "{deleted} deleted manifest(s) of this group (inspect their previous versions)"
+            ));
+        }
+        report.groups.push(g);
     }
 
     match args.output {
@@ -1701,5 +1721,9 @@ mod tests {
         assert!(next_page_marker(None, true, Some("t1")).is_err());
         assert!(next_page_marker(Some("t1".into()), true, Some("t1")).is_err());
         assert!(next_page_marker(Some(String::new()), true, None).is_err());
+        assert!(
+            next_page_marker(Some(String::new()), false, None).is_err(),
+            "Codex R10: an empty marker is never a clean end"
+        );
     }
 }
