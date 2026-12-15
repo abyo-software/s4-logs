@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use s4logs_core::chunk::{ChunkConfig, ChunkError, ChunkWriter};
-use s4logs_core::layout::{ChunkLocation, date_from_ts_ms, manifest_key};
+use s4logs_core::layout::{ChunkLocation, date_from_ts_ms, manifest_group_prefix, manifest_key};
 use s4logs_core::record::LogRecord;
 use s4logs_core::sink::{ChunkSink, SinkError};
 use thiserror::Error;
@@ -25,7 +25,7 @@ use thiserror::Error;
 use crate::cw::{CwError, CwSource};
 use crate::manifest::{
     DRAIN_VERSION, MANIFEST_VERSION, Manifest, ManifestError, ManifestObject, ManifestStore,
-    manifest_covers_window,
+    manifest_covers_window, parse_manifest_key_window,
 };
 use crate::progress::{Progress, ProgressEvent};
 use crate::shard::{MAX_STREAMS_PER_FILTER, event_pages, partition_streams};
@@ -415,6 +415,7 @@ impl DrainJob {
         let (from, to) = self.resolve_range().await?;
         let shards = self.compute_shards().await?;
         let wins = windows(from, to, self.opts.window_ms)?;
+        self.refuse_overlapping_grid(&wins).await?;
         let mut report = DrainReport {
             log_group: self.opts.log_group.clone(),
             dry_run: self.opts.dry_run,
@@ -438,6 +439,41 @@ impl DrainJob {
             report.absorb(res?);
         }
         Ok(report)
+    }
+
+    /// Refuse, before any CloudWatch read or S3 write, to drain a window that
+    /// overlaps an existing manifest's window without matching it exactly.
+    ///
+    /// Base data objects are named `{window_start_ms}-{seq}`, so a window with
+    /// the same start but a different end (re-draining with another
+    /// `--window`) would overwrite the existing window's objects while its
+    /// manifest kept claiming them; any other overlap archives the same
+    /// events twice. Re-run with the `--window` the range was drained with.
+    async fn refuse_overlapping_grid(&self, wins: &[Window]) -> Result<(), DrainError> {
+        let opts = &self.opts;
+        let prefix = manifest_group_prefix(self.sink.key_prefix(), &opts.account, &opts.log_group);
+        let existing: Vec<Window> = self
+            .manifests
+            .list(&prefix)
+            .await?
+            .iter()
+            .filter_map(|k| parse_manifest_key_window(k))
+            .collect();
+        for w in wins {
+            if let Some(e) = existing.iter().find(|e| {
+                e.start_ms < w.end_ms
+                    && w.start_ms < e.end_ms
+                    && (e.start_ms, e.end_ms) != (w.start_ms, w.end_ms)
+            }) {
+                return Err(DrainError::BadOptions(format!(
+                    "window [{}, {}) overlaps the already-drained window [{}, {}) of {} \
+                     (different --window grid); re-run with the --window that range was \
+                     drained with. Nothing was written.",
+                    w.start_ms, w.end_ms, e.start_ms, e.end_ms, opts.log_group
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Drain one window (manifest-skip, page → chunk → PUT → manifest).
@@ -767,6 +803,61 @@ mod tests {
         assert_eq!(report.windows_processed, 0);
         assert_eq!(report.records, 0);
         assert!(sink.keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redrain_on_a_different_window_grid_is_refused_before_any_write() {
+        // Codex B10 R1 Critical: base object names are `{window_start}-{seq}`,
+        // so a 1h re-drain of a day drained as one 24h window wrote over the
+        // 24h window's `DAY0-000000` object while the 24h manifest kept
+        // claiming the whole day. The overlapping drain is now refused.
+        let cw = || {
+            let mut cw = MockCw::default();
+            cw.events.push(crate::testutil::event(DAY0 + 1, "hour 0"));
+            cw.events
+                .push(crate::testutil::event(DAY0 + 5 * HOUR_MS, "hour 5"));
+            cw
+        };
+        let mut day = opts(DAY0, DAY0 + DAY_MS);
+        day.window_ms = DAY_MS;
+        let (job_day, sink, manifests) = job(cw(), day);
+        job_day.run().await.unwrap();
+        let before: Vec<(String, usize)> = sink
+            .keys()
+            .into_iter()
+            .map(|k| {
+                let n = sink.get(&k).unwrap().len();
+                (k, n)
+            })
+            .collect();
+
+        let hourly = DrainJob::new(
+            Arc::new(cw()),
+            sink.clone(),
+            manifests.clone(),
+            opts(DAY0, DAY0 + 2 * HOUR_MS),
+        );
+        let err = hourly.run().await.unwrap_err();
+        assert!(
+            format!("{err}").contains("overlaps"),
+            "expected an overlap refusal, got {err}"
+        );
+        let after: Vec<(String, usize)> = sink
+            .keys()
+            .into_iter()
+            .map(|k| {
+                let n = sink.get(&k).unwrap().len();
+                (k, n)
+            })
+            .collect();
+        assert_eq!(before, after, "nothing may be written or overwritten");
+        assert_eq!(manifests.keys().len(), 1);
+
+        // Re-running on the original grid is still an idempotent skip.
+        let mut day = opts(DAY0, DAY0 + DAY_MS);
+        day.window_ms = DAY_MS;
+        let again = DrainJob::new(Arc::new(MockCw::default()), sink, manifests, day);
+        assert_eq!(again.run().await.unwrap().windows_skipped, 1);
     }
 
     #[tokio::test]

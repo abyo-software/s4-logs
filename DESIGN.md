@@ -205,9 +205,14 @@ action = "cloudwatch"
   records / raw / compressed / 推定月額削減 / window coverage を表示。
   window が重なる manifest (別 `--window` での再 drain) は二重計上しない:
   coverage は window の和集合、gap は和集合の穴。重なり部分は object の
-  `min_ts..=max_ts` で判定し、既計上区間に完全に入る object は重複として除外、
-  境界をまたぐ object は按分せず除外して "[lower bound]" と報告
+  `min_ts..=max_ts` で判定し、既計上区間に完全に入りかつ計上済み object が
+  同時刻を覆う object は重複として CloudWatch 側から除外 (覆う object が
+  無ければ計上)、境界をまたぐ object は按分せず除外して "[lower bound]" と
+  報告。S3 側は重複も含め保存中の全 object で価格付け
   (`s4logs_drain::coverage`, 2026-12 B10 修正)。
+- drain は既存 manifest と重なるが一致しない window (別 grid) を書く前に拒否
+  する。base object 名が `{window_start}-{seq}` で window 終端を含まず、
+  別 grid の再 drain が既存 object を上書きしていたため (2026-12)。
 
 ### 11.4 drain マルチ loggroup
 

@@ -14,19 +14,26 @@
 //! - **Counting.** Manifests are visited largest window first (ties: earlier
 //!   start, then later `completed_at_ms`), and each claims its window. A
 //!   manifest whose window does not touch anything already claimed is
-//!   counted whole. Otherwise its objects are classified by the time range
-//!   the object records (`min_ts..=max_ts`, clipped to the manifest window):
+//!   counted whole. Otherwise each of its objects is classified by the time
+//!   range it records (`min_ts..=max_ts`):
 //!   - entirely outside the claimed time: counted;
-//!   - entirely inside it: a **duplicate** of data an earlier manifest already
-//!     counted, excluded (exact);
+//!   - entirely inside it, and an already-counted object covers part of the
+//!     same time: a **duplicate**, excluded;
+//!   - entirely inside it, but no counted object covers that time (the earlier
+//!     drain found nothing there, e.g. the events arrived later): counted;
 //!   - partly inside: **unresolved**. The manifest does not say how the
 //!     object's bytes split across the boundary, so the object is excluded
-//!     and reported rather than prorated. Totals are then a lower bound.
+//!     and reported rather than prorated.
+//! - **Storage** ([`Dedup::stored`]) is every distinct data object any
+//!   manifest references: duplicates still occupy S3 and are billed.
 //!
-//! The manifests record per-object time ranges only (no per-stream ranges),
-//! so a duplicate is detected at object granularity. The classification
-//! assumes that both drains of a span read the same CloudWatch events, which
-//! holds unless events arrived late or expired between the two drains.
+//! The manifests record per-object time ranges only (no per-stream ranges or
+//! event ids), so duplicates are detected at object granularity, by time.
+//! Events that one drain saw and the other did not (late arrivals,
+//! retention expiry between the drains) inside a duplicate object are not
+//! counted. Excluded data only ever lowers the counted CloudWatch side, so a
+//! report built on [`Dedup::counted`] and [`Dedup::stored`] understates, never
+//! overstates, savings.
 
 use crate::manifest::{Manifest, ManifestObject};
 
@@ -35,13 +42,15 @@ use crate::manifest::{Manifest, ManifestObject};
 pub struct Dedup<'a> {
     /// Objects to count, each once.
     pub counted: Vec<&'a ManifestObject>,
+    /// Every distinct data object (by `data_key`) any manifest references.
+    pub stored: Vec<&'a ManifestObject>,
     /// Union of every manifest window, sorted, merged (`[start, end)`).
     pub coverage: Vec<(i64, i64)>,
     /// Manifests whose window overlaps a window counted before it.
     pub overlapping_windows: u64,
-    /// Total time covered by more than one manifest window, ms.
+    /// Time covered by more than one manifest window, ms (each instant once).
     pub overlap_ms: u64,
-    /// Objects excluded because an earlier manifest already counted their span.
+    /// Objects excluded because already-counted objects cover their time.
     pub duplicate_objects: Vec<&'a ManifestObject>,
     /// Objects excluded because they straddle the boundary of already-counted
     /// time, so their duplicated share cannot be determined.
@@ -90,12 +99,25 @@ fn intersection_ms(set: &[(i64, i64)], s: i64, e: i64) -> u64 {
             let hi = b.min(e);
             if hi > lo { hi.abs_diff(lo) } else { 0 }
         })
-        .sum()
+        .fold(0u64, u64::saturating_add)
+}
+
+/// `[s, e)` ∩ `set` as intervals.
+fn intersections(set: &[(i64, i64)], s: i64, e: i64) -> impl Iterator<Item = (i64, i64)> + '_ {
+    set.iter()
+        .map(move |&(a, b)| (a.max(s), b.min(e)))
+        .filter(|(lo, hi)| hi > lo)
 }
 
 /// Whether `[s, e)` lies inside a single interval of `set`.
 fn contained(set: &[(i64, i64)], s: i64, e: i64) -> bool {
     set.iter().any(|&(a, b)| a <= s && e <= b)
+}
+
+/// An object's records as a half-open range.
+fn object_range(o: &ManifestObject) -> (i64, i64) {
+    let s = o.min_ts.min(o.max_ts);
+    (s, o.max_ts.max(s).saturating_add(1))
 }
 
 /// Deduplicate one log group's manifests (any order). See the module docs.
@@ -118,31 +140,54 @@ pub fn dedupe<'a>(manifests: &[&'a Manifest]) -> Dedup<'a> {
         ),
         ..Dedup::default()
     };
+    let mut seen_keys = std::collections::BTreeSet::new();
     let mut claimed: Vec<(i64, i64)> = Vec::new();
+    let mut counted_time: Vec<(i64, i64)> = Vec::new();
+    let mut overlaps: Vec<(i64, i64)> = Vec::new();
     for m in order {
         let (ws, we) = (m.window_start_ms, m.window_end_ms);
+        for o in &m.objects {
+            if seen_keys.insert(o.data_key.as_str()) {
+                out.stored.push(o);
+            }
+        }
         let overlap = intersection_ms(&claimed, ws, we);
         if overlap == 0 {
             out.counted.extend(m.objects.iter());
+            counted_time = union(
+                counted_time
+                    .into_iter()
+                    .chain(m.objects.iter().map(object_range)),
+            );
         } else {
             out.overlapping_windows += 1;
-            out.overlap_ms += overlap;
+            overlaps.extend(intersections(&claimed, ws, we));
+            let mut newly: Vec<(i64, i64)> = Vec::new();
             for o in &m.objects {
-                // The object's records, as a half-open range clipped to the
-                // window it was drained for.
-                let s = o.min_ts.max(ws);
-                let e = o.max_ts.saturating_add(1).min(we).max(s.saturating_add(1));
+                let (s, e) = object_range(o);
                 if intersection_ms(&claimed, s, e) == 0 {
                     out.counted.push(o);
+                    newly.push((s, e));
                 } else if contained(&claimed, s, e) {
-                    out.duplicate_objects.push(o);
+                    if intersection_ms(&counted_time, s, e) > 0 {
+                        out.duplicate_objects.push(o);
+                    } else {
+                        // The claiming drain archived nothing at this time.
+                        out.counted.push(o);
+                        newly.push((s, e));
+                    }
                 } else {
                     out.unresolved_objects.push(o);
                 }
             }
+            counted_time = union(counted_time.into_iter().chain(newly));
         }
         claimed = union(claimed.into_iter().chain(std::iter::once((ws, we))));
     }
+    out.overlap_ms = union(overlaps)
+        .iter()
+        .map(|&(a, b)| b.abs_diff(a))
+        .fold(0u64, u64::saturating_add);
     out
 }
 
@@ -204,7 +249,14 @@ mod tests {
             5 * H,
             (0..5).map(|i| obj(i * H, (i + 1) * H - 1, 10)).collect(),
         );
-        let inner = m(H, 2 * H, vec![obj(H, 2 * H - 1, 10)]);
+        let inner = m(
+            H,
+            2 * H,
+            vec![ManifestObject {
+                data_key: "hourly".into(),
+                ..obj(H, 2 * H - 1, 10)
+            }],
+        );
         let d = dedupe(&[&inner, &outer]);
         assert_eq!(d.coverage, vec![(0, 5 * H)]);
         assert_eq!(d.coverage_to_ms(), Some(5 * H));
@@ -213,6 +265,28 @@ mod tests {
         assert_eq!(d.duplicate_objects.len(), 1);
         assert!(d.unresolved_objects.is_empty());
         assert_eq!(d.overlapping_windows, 1);
+        assert_eq!(d.overlap_ms, H as u64);
+        assert_eq!(d.stored.len(), 6, "the duplicate is still stored");
+    }
+
+    #[test]
+    fn contained_object_is_counted_when_the_larger_window_had_nothing_there() {
+        // A 24h window drained empty, then an hourly drain found a late event:
+        // that event is not a duplicate of anything.
+        let day = m(0, 24 * H, vec![]);
+        let hour = m(H, 2 * H, vec![obj(H + 5, H + 5, 9)]);
+        let d = dedupe(&[&hour, &day]);
+        assert_eq!(raw(&d.counted), 9);
+        assert!(d.duplicate_objects.is_empty());
+    }
+
+    #[test]
+    fn overlap_time_counts_each_instant_once() {
+        let a = m(0, H, vec![]);
+        let b = m(0, H, vec![]);
+        let c = m(0, H, vec![]);
+        let d = dedupe(&[&a, &b, &c]);
+        assert_eq!(d.overlapping_windows, 2);
         assert_eq!(d.overlap_ms, H as u64);
     }
 
@@ -255,7 +329,7 @@ mod tests {
         // Object timestamps outside their window (legacy fixtures) do not
         // matter when nothing overlaps.
         let a = m(0, H, vec![obj(0, 1, 1)]);
-        let b = m(H, 2 * H, vec![obj(0, 1, 2)]);
+        let b = m(H, 2 * H, vec![obj(5, 6, 2)]);
         let d = dedupe(&[&a, &b]);
         assert_eq!(raw(&d.counted), 3);
         assert_eq!(d.overlapping_windows, 0);

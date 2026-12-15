@@ -52,9 +52,11 @@ pub struct GroupReport {
     pub log_group: String,
     /// Windows drained (manifest count, empty windows included).
     pub windows: u64,
-    /// Objects / records / bytes below count each drained span once: when
-    /// windows overlap (a range re-drained with a different `--window`), the
-    /// duplicate objects are excluded (see `s4logs_drain::coverage`).
+    /// `objects`, `records` and `raw_bytes` count each drained span once:
+    /// when windows overlap (a range re-drained with a different `--window`)
+    /// the duplicate objects are excluded (see `s4logs_drain::coverage`).
+    /// `compressed_bytes`, `bytes_by_class` and the S3 cost are what is
+    /// *stored*: every distinct data object, duplicates included.
     pub objects: u64,
     pub records: u64,
     /// Sum of the known per-object uncompressed sizes.
@@ -93,6 +95,12 @@ pub struct GroupReport {
     pub unresolved_overlap_objects: u64,
     pub unresolved_overlap_raw_bytes: u64,
     pub unresolved_overlap_compressed_bytes: u64,
+    /// Distinct data objects stored (counted + duplicate + unresolved).
+    pub stored_objects: u64,
+    /// Compressed bytes of the counted objects only (the compression-ratio
+    /// denominator, so the ratio compares like with like).
+    #[serde(skip)]
+    pub counted_compressed_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -134,23 +142,31 @@ fn aggregate_group(log_group: String, manifests: &[Manifest]) -> GroupReport {
         unresolved_overlap_objects: 0,
         unresolved_overlap_raw_bytes: 0,
         unresolved_overlap_compressed_bytes: 0,
+        stored_objects: 0,
+        counted_compressed_bytes: 0,
     };
     let refs: Vec<&Manifest> = manifests.iter().collect();
     let d = dedupe(&refs);
     for o in &d.counted {
         g.objects += 1;
-        g.records += o.record_count;
-        g.compressed_bytes += o.body_len;
+        g.records = g.records.saturating_add(o.record_count);
+        g.counted_compressed_bytes = g.counted_compressed_bytes.saturating_add(o.body_len);
+        match o.raw_bytes {
+            Some(raw) => g.raw_bytes = g.raw_bytes.saturating_add(raw),
+            None => g.objects_missing_raw += 1,
+        }
+    }
+    // S3 side: everything stored, duplicates included (they are billed).
+    for o in &d.stored {
+        g.stored_objects += 1;
+        g.compressed_bytes = g.compressed_bytes.saturating_add(o.body_len);
         // An absent class bills at Standard, and is folded into the
         // STANDARD bucket so the breakdown still sums to the total.
         let class = o.storage_class.as_deref().unwrap_or("STANDARD");
-        *g.bytes_by_class.entry(class.to_owned()).or_default() += o.body_len;
+        let b = g.bytes_by_class.entry(class.to_owned()).or_default();
+        *b = b.saturating_add(o.body_len);
         if o.storage_class.is_none() {
             g.objects_assumed_standard += 1;
-        }
-        match o.raw_bytes {
-            Some(raw) => g.raw_bytes += raw,
-            None => g.objects_missing_raw += 1,
         }
     }
     // Coverage is the union of the windows; gaps are holes in the union.
@@ -184,8 +200,9 @@ fn finish_pricing(g: &mut GroupReport) {
         .map(|(class, bytes)| gib(*bytes) * s3_price_per_gib_month(Some(class.as_str())))
         .sum();
     g.est_monthly_savings_usd = g.cw_monthly_usd - g.s3_monthly_usd;
-    g.compression_ratio = (g.objects_missing_raw == 0 && g.raw_bytes > 0 && g.compressed_bytes > 0)
-        .then(|| g.raw_bytes as f64 / g.compressed_bytes as f64);
+    g.compression_ratio =
+        (g.objects_missing_raw == 0 && g.raw_bytes > 0 && g.counted_compressed_bytes > 0)
+            .then(|| g.raw_bytes as f64 / g.counted_compressed_bytes as f64);
 }
 
 /// Pure summary over `log_group → manifests` (already selector-filtered).
@@ -218,14 +235,16 @@ fn build_summary(scope: String, by_group: BTreeMap<String, Vec<Manifest>>) -> Re
         unresolved_overlap_objects: 0,
         unresolved_overlap_raw_bytes: 0,
         unresolved_overlap_compressed_bytes: 0,
+        stored_objects: 0,
+        counted_compressed_bytes: 0,
     };
     for g in &groups {
         total.windows += g.windows;
         total.objects += g.objects;
-        total.records += g.records;
-        total.raw_bytes += g.raw_bytes;
+        total.records = total.records.saturating_add(g.records);
+        total.raw_bytes = total.raw_bytes.saturating_add(g.raw_bytes);
         total.objects_missing_raw += g.objects_missing_raw;
-        total.compressed_bytes += g.compressed_bytes;
+        total.compressed_bytes = total.compressed_bytes.saturating_add(g.compressed_bytes);
         total.objects_assumed_standard += g.objects_assumed_standard;
         for (class, bytes) in &g.bytes_by_class {
             *total.bytes_by_class.entry(class.clone()).or_default() += bytes;
@@ -238,6 +257,8 @@ fn build_summary(scope: String, by_group: BTreeMap<String, Vec<Manifest>>) -> Re
         total.unresolved_overlap_objects += g.unresolved_overlap_objects;
         total.unresolved_overlap_raw_bytes += g.unresolved_overlap_raw_bytes;
         total.unresolved_overlap_compressed_bytes += g.unresolved_overlap_compressed_bytes;
+        total.stored_objects += g.stored_objects;
+        total.counted_compressed_bytes += g.counted_compressed_bytes;
     }
     finish_pricing(&mut total);
     ReportSummary {
@@ -300,7 +321,7 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
     if g.overlapping_windows > 0 {
         lines.push(format!(
             "  overlap : {} window(s) re-drain time already covered ({:.1} h); \
-             {} duplicate object(s) ({} raw) counted once",
+             {} duplicate object(s) ({} known raw) counted once, still stored and priced on the S3 side",
             g.overlapping_windows,
             g.overlap_ms as f64 / 3_600_000.0,
             g.duplicate_objects,
@@ -308,8 +329,8 @@ fn group_lines(g: &GroupReport) -> Vec<String> {
         ));
         if g.unresolved_overlap_objects > 0 {
             lines.push(format!(
-                "            {} object(s) ({} raw) straddle an overlap edge and are excluded \
-                 [totals are a lower bound]",
+                "            {} object(s) ({} known raw) straddle an overlap edge and are \
+                 excluded from the CloudWatch side [lower bound]",
                 g.unresolved_overlap_objects,
                 format_bytes(g.unresolved_overlap_raw_bytes)
             ));
@@ -426,8 +447,10 @@ mod tests {
         record_count: u64,
         storage_class: Option<&str>,
     ) -> ManifestObject {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ManifestObject {
-            data_key: "k".into(),
+            data_key: format!("obj-{n}"),
             etag: None,
             crc32c: 0,
             body_len,
@@ -631,7 +654,10 @@ mod tests {
     }
 
     fn obj_at(min_ts: i64, max_ts: i64, raw: u64) -> ManifestObject {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ManifestObject {
+            data_key: format!("k{n}"),
             min_ts,
             max_ts,
             ..obj(raw / 10, Some(raw), 1)
@@ -678,8 +704,17 @@ mod tests {
         assert_eq!(r.duplicate_objects, 2);
         assert_eq!(r.duplicate_raw_bytes, 20 * g);
         assert_eq!(r.unresolved_overlap_objects, 0);
-        // 20 GiB raw / 4 * $0.03 = $0.15 CW vs 2 GiB at $0.023 = $0.046.
-        assert!((r.est_monthly_savings_usd - (0.15 - 0.046)).abs() < 1e-9);
+        // CloudWatch side: 20 GiB raw / 4 * $0.03 = $0.15. S3 side: all four
+        // stored objects (2 GiB counted + 2 GiB duplicate) at $0.023/GiB.
+        assert_eq!(r.stored_objects, 4);
+        assert_eq!(r.compressed_bytes, 4 * g);
+        assert!((r.cw_monthly_usd - 0.15).abs() < 1e-9);
+        assert!((r.s3_monthly_usd - 4.0 * 0.023).abs() < 1e-9);
+        assert_eq!(
+            r.compression_ratio,
+            Some(10.0),
+            "ratio over counted objects"
+        );
         let text = group_lines(&r).join("\n");
         assert!(text.contains("2 window(s) re-drain"), "{text}");
         assert!(!text.contains("lower bound"), "{text}");
