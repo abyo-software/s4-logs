@@ -3427,6 +3427,7 @@ dependencies = [
  "futures",
  "globset",
  "metrics",
+ "metrics-exporter-prometheus",
  "proptest",
  "s4logs-core",
  "serde",
