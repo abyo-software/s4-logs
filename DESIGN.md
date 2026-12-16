@@ -91,8 +91,12 @@ per frame: min_ts i64 LE | max_ts i64 LE        (16 B/frame)
 - `FilterLogEvents` (stream 横断、interleaved) を nextToken でページング。
   ThrottlingException は exponential backoff + jitter。並列度は
   `--concurrency` (default 2) で window 並列、quota は適応的に譲る。
-- 冪等性: window 処理前に manifest の存在を確認、あれば skip。再実行で同名
-  object (`{window_start_ms}-{seq:06}`) を上書きしても内容は決定的なので安全。
+- 冪等性: window 処理前に manifest の存在を確認、あれば skip。manifest の無い
+  window の再実行は同名 object (`{window_start_ms}-{seq:06}`) をその時点の
+  CloudWatch の内容で上書きする。CloudWatch 側が同じ event を返す間だけ安全で、
+  retention で一部が期限切れなら既存 object をより少ないデータで上書きする
+  (shard_streams > 1 では内容の byte 順も決定的でない)。manifest を消して
+  再 drain させる運用はしない (2026-12)。
 - manifest JSON (version=1): account, log_group (raw), window_start_ms,
   window_end_ms, objects[{data_key, etag, crc32c, body_len, record_count,
   min_ts, max_ts, raw_bytes?}], record_count, completed_at_ms, drain_version。
@@ -227,7 +231,8 @@ action = "cloudwatch"
 ### 11.4 drain マルチ loggroup
 
 - `--log-group` は glob (globset) を受け、`--all` で DescribeLogGroups 全列挙。
-  group ごとに独立 DrainJob (失敗 group は skip + 集計報告、exit code 1)。
+  group ごとに独立 DrainJob (失敗 group は skip + 集計報告)。exit code は
+  拒否以外の失敗が 1 つでもあれば 1、失敗がすべて拒否 (Refusal) なら 3。
 
 ## 12. Wave 4 amendments (2026-06-10 追記)
 
@@ -237,8 +242,9 @@ action = "cloudwatch"
   `raw_bytes` と同じ byte 互換規律。クリーンな reconcile は manifest を
   書き換えない。
 - **Reconcile 追補オブジェクト命名**: `{window_start_ms}-r{attempt:02}{seq:04}`。
-  base の `{seq:06}` (6 桁固定) と衝突しない。attempt は manifest 内の既存
-  最大 +1 (1–99、超過は typed error → manifest 削除 + 再 drain を案内)。
+  base の `{seq:06}` (6 桁固定) と衝突しない。attempt は manifest 内と保存済み
+  data key の既存最大 +1 (1–99、超過は typed error → 新しい `--prefix` での
+  drain を案内。manifest 削除 + 再 drain は案内しない: 2026-12)。
 - **決定性 (§7)**: `shard_streams > 1` では object 名は決定的のまま、
   **content は byte 決定的でなくなる** (shard ページの完了順 interleave。
   レコード集合は同一、S4LT は min/max なので順序不要)。manifest-skip の
