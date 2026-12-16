@@ -500,15 +500,21 @@ pub fn analyze_group(inp: GroupInputs<'_>) -> GroupAudit {
                 .iter()
                 .map(|&(start_ms, end_ms)| Window { start_ms, end_ms })
             {
+                // Every kept-grid window that overlaps the range counts, not
+                // only those inside it: a damaged off-grid window (for
+                // example an hourly window whose object now holds the
+                // restored daily bytes) lies inside a larger kept window.
+                // The union of those windows must cover the whole range.
                 let kept: Vec<Window> = windows
                     .iter()
-                    .filter(|w| c.start_ms <= w.start_ms && w.end_ms <= c.end_ms && on_grid(w, k))
+                    .filter(|w| w.start_ms < c.end_ms && c.start_ms < w.end_ms && on_grid(w, k))
                     .copied()
                     .collect();
                 let covered =
                     s4logs_drain::coverage_union(kept.iter().map(|w| (w.start_ms, w.end_ms)));
-                let full =
-                    covered.len() == 1 && covered[0].0 <= c.start_ms && covered[0].1 >= c.end_ms;
+                let full = covered
+                    .iter()
+                    .any(|&(s, e)| s <= c.start_ms && e >= c.end_ms);
                 if !full {
                     repair_blockers.push(format!(
                         "the --keep-window grid does not cover the whole damaged range {}-{}",
@@ -2070,6 +2076,258 @@ mod tests {
             g.repair_blockers
                 .iter()
                 .any(|b| b.contains("--keep-window"))
+        );
+    }
+
+    fn ver(id: &str, etag: &str, latest: bool) -> VersionInfo {
+        VersionInfo {
+            version_id: id.into(),
+            etag: etag.into(),
+            size: 1,
+            is_latest: latest,
+            delete_marker: false,
+        }
+    }
+
+    fn blockers_of(
+        ms: &[(Window, Option<Manifest>)],
+        objects: &BTreeMap<String, ObjectInfo>,
+        versions: Option<&BTreeMap<String, Vec<VersionInfo>>>,
+        keep: i64,
+    ) -> GroupAudit {
+        analyze_group(GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests: ms,
+            unreadable_manifests: Vec::new(),
+            objects,
+            versions,
+            keep_window_ms: Some(keep),
+            versioning_enabled: true,
+        })
+    }
+
+    fn not_covered(g: &GroupAudit) -> bool {
+        g.repair_blockers
+            .iter()
+            .any(|b| b.contains("does not cover the whole damaged range"))
+    }
+
+    type Fixture = (
+        Vec<(Window, Option<Manifest>)>,
+        BTreeMap<String, ObjectInfo>,
+        BTreeMap<String, Vec<VersionInfo>>,
+    );
+
+    /// The 1.3.0 repro after the repair in docs/archive-overwrite-recovery.md
+    /// section 2: a daily window (kept) and hourly windows that overwrote its
+    /// first object; the daily bytes were restored.
+    fn repaired_daily_over_hourly() -> Fixture {
+        let day = w(D, D + DAY);
+        let ms = vec![
+            (day, Some(manifest(day, &[(key(D, 0), "day")]))),
+            (
+                w(D, D + H),
+                Some(manifest(w(D, D + H), &[(key(D, 0), "h0")])),
+            ),
+            (
+                w(D + H, D + 2 * H),
+                Some(manifest(w(D + H, D + 2 * H), &[(key(D + H, 0), "h1")])),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D, 0), obj("day")), (key(D + H, 0), obj("h1"))]);
+        let versions = BTreeMap::from([
+            (
+                key(D, 0),
+                vec![
+                    ver("v3", "day", true),
+                    ver("v2", "h0", false),
+                    ver("v1", "day", false),
+                ],
+            ),
+            (key(D + H, 0), vec![ver("w1", "h1", true)]),
+        ]);
+        (ms, objects, versions)
+    }
+
+    /// Real-AWS F1: after a correct repair the off-grid hourly manifest's
+    /// claim is overwritten (by the restored daily bytes). Its window lies
+    /// inside the kept daily window, so the kept grid covers it: no blocker.
+    /// The overlap is still a finding (exit 4) until the other grid is
+    /// removed.
+    #[test]
+    fn after_a_full_repair_there_is_no_blocker_and_the_overlap_is_still_a_finding() {
+        let (ms, objects, versions) = repaired_daily_over_hourly();
+        let g = blockers_of(&ms, &objects, Some(&versions), DAY);
+        assert!(g.repair_blockers.is_empty(), "{:?}", g.repair_blockers);
+        // Every kept-grid claim is current; the hourly claim is overwritten.
+        for m in &g.manifest_inventory {
+            for o in &m.objects {
+                assert_eq!(
+                    o.needs_restore,
+                    m.on_kept_grid == Some(false) && o.key == key(D, 0),
+                    "{m:?}"
+                );
+            }
+        }
+        assert!(g.affected());
+        let r = AuditReport {
+            bucket: "b".into(),
+            prefix: "s4logs".into(),
+            versioning: "Enabled".into(),
+            groups_scanned: 1,
+            groups: vec![g],
+            unparsed_manifest_keys: Vec::new(),
+            deleted_manifest_keys: Vec::new(),
+            manifest_history_conflicts: Vec::new(),
+        };
+        assert!(
+            r.has_findings(),
+            "exit 4 stays until the other grid is removed"
+        );
+        let text = report_lines(&r).join("\n");
+        assert!(text.contains("repair preconditions hold"), "{text}");
+        assert!(!text.contains("repair blocked"), "{text}");
+    }
+
+    /// Mid-repair: one of two overwritten objects of the kept window was
+    /// restored. Both the kept window (one claim left to restore) and the
+    /// off-grid window (its claim now overwritten by the restored bytes) are
+    /// damaged ranges, and the kept window covers both.
+    #[test]
+    fn mid_repair_with_one_of_two_objects_restored_has_no_blocker() {
+        let day = w(D, D + DAY);
+        let hour = w(D, D + H);
+        let ms = vec![
+            (
+                day,
+                Some(manifest(day, &[(key(D, 0), "day0"), (key(D, 1), "day1")])),
+            ),
+            (
+                hour,
+                Some(manifest(hour, &[(key(D, 0), "h0"), (key(D, 1), "h1")])),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D, 0), obj("day0")), (key(D, 1), obj("h1"))]);
+        let versions = BTreeMap::from([
+            (
+                key(D, 0),
+                vec![
+                    ver("a3", "day0", true),
+                    ver("a2", "h0", false),
+                    ver("a1", "day0", false),
+                ],
+            ),
+            (
+                key(D, 1),
+                vec![ver("b2", "h1", true), ver("b1", "day1", false)],
+            ),
+        ]);
+        let g = blockers_of(&ms, &objects, Some(&versions), DAY);
+        assert!(g.repair_blockers.is_empty(), "{:?}", g.repair_blockers);
+        let restore: Vec<(bool, String)> = g
+            .manifest_inventory
+            .iter()
+            .flat_map(|m| {
+                m.objects
+                    .iter()
+                    .filter(|o| o.needs_restore)
+                    .map(|o| (m.on_kept_grid == Some(true), o.key.clone()))
+            })
+            .collect();
+        assert_eq!(restore, vec![(true, key(D, 1)), (false, key(D, 0))]);
+    }
+
+    /// The kept grid truly does not cover the damaged range: 1h kept, but
+    /// only the first hour of the daily range has an hourly manifest.
+    #[test]
+    fn a_kept_grid_that_does_not_cover_the_damaged_range_is_a_blocker() {
+        let (ms, objects, versions) = repaired_daily_over_hourly();
+        let g = blockers_of(&ms, &objects, Some(&versions), H);
+        assert!(not_covered(&g), "{:?}", g.repair_blockers);
+        // A grid with no manifest at all.
+        let g = blockers_of(&ms, &objects, Some(&versions), 30 * 60_000);
+        assert!(not_covered(&g), "{:?}", g.repair_blockers);
+    }
+
+    /// Two kept windows with a gap between them inside the damaged range.
+    #[test]
+    fn kept_windows_with_a_gap_are_a_blocker() {
+        let three = w(D, D + 3 * H);
+        let ms = vec![
+            (three, Some(manifest(three, &[(key(D, 0), "t")]))),
+            (
+                w(D, D + H),
+                Some(manifest(w(D, D + H), &[(key(D, 0), "h0")])),
+            ),
+            (
+                w(D + 2 * H, D + 3 * H),
+                Some(manifest(
+                    w(D + 2 * H, D + 3 * H),
+                    &[(key(D + 2 * H, 0), "h2")],
+                )),
+            ),
+        ];
+        let objects = BTreeMap::from([(key(D, 0), obj("h0")), (key(D + 2 * H, 0), obj("h2"))]);
+        let versions = BTreeMap::from([
+            (
+                key(D, 0),
+                vec![ver("v2", "h0", true), ver("v1", "t", false)],
+            ),
+            (key(D + 2 * H, 0), vec![ver("w1", "h2", true)]),
+        ]);
+        let g = blockers_of(&ms, &objects, Some(&versions), H);
+        assert!(not_covered(&g), "{:?}", g.repair_blockers);
+        // The 3h grid itself covers its range.
+        let g = blockers_of(&ms, &objects, Some(&versions), 3 * H);
+        assert!(!not_covered(&g), "{:?}", g.repair_blockers);
+    }
+
+    /// The other blockers stay in the repaired state: versioning not
+    /// Enabled, an unreadable manifest, no version holding a recorded ETag.
+    #[test]
+    fn other_blockers_are_reported_in_the_repaired_state() {
+        let (ms, objects, versions) = repaired_daily_over_hourly();
+        let base = || GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests: &ms,
+            unreadable_manifests: Vec::new(),
+            objects: &objects,
+            versions: Some(&versions),
+            keep_window_ms: Some(DAY),
+            versioning_enabled: true,
+        };
+        let g = analyze_group(GroupInputs {
+            versioning_enabled: false,
+            ..base()
+        });
+        assert_eq!(g.repair_blockers, vec!["bucket versioning is not Enabled"]);
+
+        let g = analyze_group(GroupInputs {
+            unreadable_manifests: vec!["k (bad json)".into()],
+            ..base()
+        });
+        assert_eq!(
+            g.repair_blockers,
+            vec!["1 unreadable or mismatched manifest(s)"]
+        );
+
+        // The hourly bytes h0 are in no version any more.
+        let mut no_h0 = versions.clone();
+        no_h0.insert(
+            key(D, 0),
+            vec![ver("v3", "day", true), ver("v1", "day", false)],
+        );
+        let g = analyze_group(GroupInputs {
+            versions: Some(&no_h0),
+            ..base()
+        });
+        assert_eq!(g.repair_blockers.len(), 1, "{:?}", g.repair_blockers);
+        assert!(
+            g.repair_blockers[0].starts_with("no object version holds the recorded bytes of"),
+            "{:?}",
+            g.repair_blockers
         );
     }
 
