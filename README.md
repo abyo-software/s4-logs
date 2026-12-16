@@ -593,6 +593,26 @@ anyone, not just us. S4 Logs handles this honestly:
   defaults (`--min-age 1h` plus a periodic reconcile sweep) — if you run
   the daemon, this failure mode requires actively opting out of the
   safeguards.
+- **The re-drain guard (1.4.0) has known gaps.** A drain refuses a window
+  that overlaps an archived window of another size, but:
+  (1) a window with data objects and no manifest is drained again (that is
+  how an interrupted window resumes), so deleting a manifest by hand lets a
+  re-drain rewrite that window's objects: never delete a manifest to force a
+  re-drain;
+  (2) the guard is LIST-then-write, not a lock: two drains of the same group
+  with different `--window` started at the same moment can still overwrite
+  each other;
+  (3) the retention gate trusts a valid manifest and does not check that the
+  objects it claims still exist with the recorded ETag (run `s4logs
+  audit-archive` before any retention change);
+  (4) a refused retention plan under `--apply-retention` still exits 0 (the
+  refusal is only printed);
+  (5) `s4logs report` does not check that a manifest's content matches its
+  key;
+  (6) a reconcile retry after a failed manifest update writes the late
+  events again under the next attempt name (no loss; `grep` / `restore` may
+  return them twice).
+  See [`docs/archive-overwrite-recovery.md`](docs/archive-overwrite-recovery.md).
 - **Drain speed is latency-bound, not quota-bound.** A real 5 GiB drain
   took 94.6 min at `--concurrency 4` with zero throttling and $0 in API
   charges; FilterLogEvents page latency is the bottleneck, so TB-scale

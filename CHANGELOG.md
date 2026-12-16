@@ -147,7 +147,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`audit-archive` does). A refused retention plan under
   `--apply-retention` still exits 0. A reconcile retry after a failed
   manifest update writes the late events again under the next attempt
-  name (no loss; `grep` / `restore` may return them twice). Archives that already have overlapping manifests are not
+  name (no loss; `grep` / `restore` may return them twice). `s4logs report`
+  files each manifest under the log group in its key and does not check that
+  the manifest's own account, group and window match that key
+  (`audit-archive` does). Archives that already have overlapping manifests are not
   repaired (`s4logs report` shows them as `overlapping_windows`; their data
   objects may already have been overwritten). The guard is LIST-then-write,
   so two drains of the same group with different `--window` started at the
