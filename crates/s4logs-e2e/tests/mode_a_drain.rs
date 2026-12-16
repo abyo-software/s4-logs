@@ -221,3 +221,113 @@ async fn mode_a_drain_end_to_end() {
     assert!(!plan_gap.applied, "gap must refuse even with apply=true");
     assert_eq!(plan_gap.missing_windows.len(), 1);
 }
+
+/// Overwrite guards against real S3 listing semantics (LocalStack): a
+/// re-drain on another `--window` grid, and a re-drain over an unreadable
+/// manifest whose window has data objects, are both refused before any
+/// write; an unreadable manifest without data objects is drained over.
+#[tokio::test]
+#[ignore = "requires LocalStack (docker compose up -d localstack)"]
+async fn overwrite_guards_refuse_before_any_write() {
+    let Some(ctx) = common::ctx("guards").await else {
+        return;
+    };
+    let run_id = common::now_ms();
+    let group = format!("/s4logs-e2e/guards/{run_id}");
+    let boundary = common::recent_day_boundary(2 * HOUR_MS + 15 * 60_000);
+    let day = boundary - DAY_MS;
+    common::create_group_and_streams(&ctx.cw, &group, &["s"]).await;
+    let batch: Vec<(i64, String)> = (0..24i64)
+        .map(|h| {
+            (
+                day + h * HOUR_MS + 60_000,
+                format!("guard h={h:02} {run_id}"),
+            )
+        })
+        .collect();
+    common::put_events(&ctx.cw, &group, "s", &batch).await;
+
+    let store = ObjectStore::new(ctx.s3.clone(), &ctx.bucket, PREFIX);
+    let cw = Arc::new(AwsCwSource::new(ctx.cw.clone()));
+    let manifests = Arc::new(ObjectStoreManifestStore::new(store.clone()));
+    let job = |from: i64, to: i64, window_ms: i64| {
+        let mut o = DrainOptions::new(ACCT, &group);
+        o.from_ms = Some(from);
+        o.to_ms = Some(to);
+        o.window_ms = window_ms;
+        DrainJob::new(cw.clone(), Arc::new(store.clone()), manifests.clone(), o)
+    };
+    let snapshot = || async {
+        let keys = common::list_all_keys(&ctx.s3, &ctx.bucket, "").await;
+        let mut out = Vec::new();
+        for k in keys.into_iter().filter(|k| {
+            k.contains(&format!("{run_id}"))
+                || k.contains(&s4logs_core::layout::sanitize_log_group(&group))
+        }) {
+            let b = store.get_bytes(&k).await.unwrap();
+            out.push((k, b));
+        }
+        out
+    };
+
+    // Day drained as one 24h window.
+    let r = job(day, day + DAY_MS, DAY_MS).run().await.unwrap();
+    assert_eq!(r.records, 24);
+    let after_day = snapshot().await;
+    assert!(!after_day.is_empty());
+
+    // 1h re-drain over the same day: overlap refusal, nothing written.
+    let err = job(day, day + 2 * HOUR_MS, HOUR_MS)
+        .run()
+        .await
+        .unwrap_err();
+    assert!(err.overlap_refusal().is_some(), "{err}");
+    assert_eq!(
+        snapshot().await,
+        after_day,
+        "overlap refusal wrote something"
+    );
+
+    // Corrupt the day manifest: the 24h re-drain must refuse (data objects
+    // exist), not rewrite DAY-000000 with what CloudWatch holds.
+    let mkey = s4logs_core::layout::manifest_key(PREFIX, ACCT, &group, day, day + DAY_MS);
+    store
+        .put_bytes(&mkey, bytes::Bytes::from_static(b"{\"version\":1"))
+        .await
+        .unwrap();
+    let before = snapshot().await;
+    let err = job(day, day + DAY_MS, DAY_MS).run().await.unwrap_err();
+    match err.refusal() {
+        Some(s4logs_drain::Refusal::UnreadableManifest(r)) => {
+            assert_eq!(r.windows.len(), 1);
+            assert_eq!(r.windows[0].data_objects, 1);
+            assert!(
+                r.windows[0]
+                    .first_data_key
+                    .ends_with(&format!("/{day}-000000.jsonl.zst"))
+            );
+        }
+        other => panic!("expected an unreadable-manifest refusal, got {other:?}: {err}"),
+    }
+    assert_eq!(
+        snapshot().await,
+        before,
+        "unreadable-manifest refusal wrote something"
+    );
+
+    // A second group-day with an unreadable manifest and no data object is
+    // drained as before.
+    let next = day + DAY_MS;
+    let batch: Vec<(i64, String)> = vec![(next + 60_000, format!("next {run_id}"))];
+    common::put_events(&ctx.cw, &group, "s", &batch).await;
+    let nkey = s4logs_core::layout::manifest_key(PREFIX, ACCT, &group, next, next + HOUR_MS);
+    store
+        .put_bytes(&nkey, bytes::Bytes::from_static(b"garbage"))
+        .await
+        .unwrap();
+    let r = job(next, next + HOUR_MS, HOUR_MS).run().await.unwrap();
+    assert_eq!(r.windows_processed, 1);
+    assert_eq!(r.records, 1);
+    let m = Manifest::from_json_bytes(&store.get_bytes(&nkey).await.unwrap()).unwrap();
+    assert_eq!(m.record_count, 1);
+}
