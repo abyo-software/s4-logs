@@ -20,7 +20,8 @@ s4logs audit-archive --bucket my-archive-bucket --log-group /app/api --output js
 ```
 
 It needs only S3 read permissions (`s3:ListBucket`, `s3:GetObject`,
-`s3:GetBucketVersioning`, `s3:ListBucketVersions`). Exit 0 means clean;
+`s3:GetBucketVersioning`, and on a versioned bucket `s3:ListBucketVersions`
+and `s3:GetObjectVersion`). Exit 0 means clean;
 exit 4 means it found something. It needs `s3:GetBucketVersioning` (exit 1 without it). It reads every
 manifest (one GET each) and
 compares each recorded ETag with the object's current ETag. A manifest
@@ -61,7 +62,9 @@ cutoff. So retention jobs for the group stop calling `PutRetentionPolicy`
 after the upgrade. **That does not undo a policy that is already active:**
 a retention applied earlier (for example by 1.3.0) keeps expiring events.
 Before any repair, check the group's current retention
-(`aws logs describe-log-groups --log-group-name-prefix G`) and, while you
+(`aws logs describe-log-groups --log-group-name-prefix G`; it also lists
+other groups whose names start with `G`, so read the entry whose
+`logGroupName` is exactly `G`) and, while you
 repair, remove it (`aws logs delete-retention-policy --log-group-name G`)
 or lengthen it so CloudWatch keeps the damaged range. **It does not catch every damaged
 group.** If the overwriting run failed before it wrote its manifest, or its
@@ -124,7 +127,10 @@ bytes.
    newer bytes. `grep` and `restore` fall back to reading the whole object,
    with a warning.
 3. Run `audit-archive --keep-window <kept>` again. Every kept-grid claim
-   must now be `current`.
+   must now be `current`, and `repair_blockers` stays `[]`. The other
+   grid's claims on the restored keys now show `OVERWRITTEN` (they hold the
+   kept grid's bytes again); that is expected, and the exit code stays 4
+   while the other grid's manifests remain (see below).
    - The ETag matches the recorded one only when the ETag is the MD5 of the
      body (no encryption, or SSE-S3). With SSE-KMS or SSE-C the ETag
      changes, and the claim stays `OVERWRITTEN`. In that case, check that
