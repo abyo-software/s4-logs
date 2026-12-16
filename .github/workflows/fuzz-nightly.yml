@@ -87,10 +87,13 @@ jobs:
       - name: Install cargo-bolero
         run: cargo install cargo-bolero
       - name: Run bolero target with libfuzzer
+        # `-T` is cargo-bolero's own run-time flag (0.13 rejects libFuzzer
+        # flags after `--`). No `|| echo`: a crash or a CLI error must fail
+        # the job so the issue step and the crash artifact fire.
         run: |
-          cargo bolero test --engine libfuzzer --profile release "${{ matrix.target }}" -- \
-            -max_total_time=$(( ${{ github.event.inputs.bolero_minutes || '30' }} * 60 )) \
-            || echo "fuzz target found a crash, see corpus artifact"
+          cargo bolero test --engine libfuzzer --profile release \
+            -T "$(( ${{ github.event.inputs.bolero_minutes || '30' }} * 60 ))s" \
+            "${{ matrix.target }}"
         working-directory: crates/${{ matrix.crate }}
       - name: Upload corpus + crash artifact
         if: always()
@@ -118,8 +121,8 @@ jobs:
                          `\`\`\`bash\n` +
                          `# proptest regression replay (download artifact, place .proptest-regressions in repo)\n` +
                          `PROPTEST_CASES=1000000 cargo test -p s4logs-core --release --test proptest_format --test fuzz_bolero\n\n` +
-                         `# bolero crash replay (from crates/s4logs-core)\n` +
-                         `cargo bolero test --engine libfuzzer --profile release <target> -- <crash-file>\n` +
+                         `# bolero crash replay: put the crash file from the artifact in crates/<crate>/tests/__fuzz__/<target>/crashes/, then from crates/<crate> (s4logs-core, s4logs-gateway or s4-emf)\n` +
+                         `cargo test --test fuzz_bolero <target> -- --exact\n` +
                          `\`\`\`\n`;
             await github.rest.issues.create({
               owner: context.repo.owner,
