@@ -49,6 +49,11 @@ pub struct RetentionPlan {
     /// in the group (another `--window` grid; data may have been
     /// overwritten). Must be empty to proceed, whatever the cutoff.
     pub conflicting_windows: Vec<Window>,
+    /// Other manifest windows of the group (newer than the cutoff, or of
+    /// another grid) whose manifest exists but cannot be read. Must be empty
+    /// to proceed: once applied, the policy keeps expiring events as they
+    /// age into those windows.
+    pub unreadable_windows: Vec<Window>,
     pub applied: bool,
 }
 
@@ -56,7 +61,9 @@ impl RetentionPlan {
     /// Fail-closed verdict: true only when every required window is covered
     /// and the group has no conflicting (overlapping, unequal) manifests.
     pub fn allowed(&self) -> bool {
-        self.missing_windows.is_empty() && self.conflicting_windows.is_empty()
+        self.missing_windows.is_empty()
+            && self.conflicting_windows.is_empty()
+            && self.unreadable_windows.is_empty()
     }
 }
 
@@ -131,7 +138,7 @@ pub async fn plan_retention(
         .iter()
         .filter_map(|k| crate::manifest::parse_manifest_key_window(k))
         .collect();
-    let conflicted = overlapping_windows(existing);
+    let conflicted = overlapping_windows(existing.clone());
     let mut missing_windows: Vec<Window> = Vec::new();
     for w in &required_windows {
         if conflicted
@@ -158,10 +165,41 @@ pub async fn plan_retention(
             missing_windows.push(*w);
         }
     }
+    // Every other manifest of the group must be readable too (Codex R16):
+    // a corrupt manifest newer than the cutoff is not required today, but
+    // the applied policy keeps expiring events as they age into it.
+    let required: std::collections::HashSet<Window> = required_windows.iter().copied().collect();
+    let mut unreadable_windows = Vec::new();
+    let mut others: Vec<Window> = existing
+        .into_iter()
+        .filter(|w| !required.contains(w))
+        .collect();
+    others.sort_unstable();
+    others.dedup();
+    for w in others {
+        let key = manifest_key(
+            key_prefix,
+            &req.account,
+            &req.log_group,
+            w.start_ms,
+            w.end_ms,
+        );
+        let ok = match manifests.get(&key).await? {
+            // Listed but gone by now: nothing to read, nothing claimed.
+            None => true,
+            Some(bytes) => {
+                manifest_covers_window(&bytes, &req.account, &req.log_group, w.start_ms, w.end_ms)
+            }
+        };
+        if !ok {
+            unreadable_windows.push(w);
+        }
+    }
     // Overlapping manifests anywhere in the group block the gate, also when
     // they are newer than the cutoff: once applied, the policy keeps
     // expiring events as they age into the damaged range.
     Ok(RetentionPlan {
+        unreadable_windows,
         conflicting_windows: conflicted,
         log_group: req.log_group.clone(),
         retention_days: req.retention_days,
@@ -425,6 +463,36 @@ mod tests {
             plan_retention(&store, PREFIX, &r).await.unwrap_err(),
             DrainError::BadOptions(_)
         ));
+    }
+
+    /// Codex R16 High 5: an unreadable manifest newer than the cutoff is
+    /// not a required window today, but once the policy is applied CloudWatch
+    /// keeps expiring events as they age into it. It blocks the gate.
+    #[tokio::test]
+    async fn unreadable_manifest_newer_than_the_cutoff_blocks_the_gate() {
+        let now = DAY0 + 10 * DAY_MS;
+        let r = req(7, now);
+        let required = windows_covering(DAY0, DAY0 + 3 * DAY_MS, HOUR_MS).unwrap();
+        let store = MemoryManifestStore::new();
+        seed(&store, &required).await;
+        assert!(plan_retention(&store, PREFIX, &r).await.unwrap().allowed());
+        // A recent window (newer than the 7-day cutoff) with a corrupt
+        // manifest.
+        let recent = Window {
+            start_ms: now - DAY_MS,
+            end_ms: now - DAY_MS + HOUR_MS,
+        };
+        store
+            .put(
+                &manifest_key(PREFIX, ACCT, GROUP, recent.start_ms, recent.end_ms),
+                Bytes::from_static(b"{\"version\""),
+            )
+            .await
+            .unwrap();
+        let plan = plan_retention(&store, PREFIX, &r).await.unwrap();
+        assert!(!plan.allowed(), "{plan:?}");
+        assert_eq!(plan.unreadable_windows, vec![recent]);
+        assert!(plan.missing_windows.is_empty());
     }
 
     #[tokio::test]

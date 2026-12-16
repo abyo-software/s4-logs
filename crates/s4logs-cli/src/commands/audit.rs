@@ -626,8 +626,9 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
     }
     if !r.deleted_manifest_keys.is_empty() {
         l.push(format!(
-            "  DELETED MANIFESTS (latest version is a delete marker; their windows may hide \
-             an overwrite, inspect the previous version): {}",
+            "  DELETED MANIFESTS (a delete marker in the version history, latest or not: \
+             deleted, or deleted and written again; their windows may hide an overwrite, \
+             inspect the previous versions): {}",
             r.deleted_manifest_keys.len()
         ));
         for k in &r.deleted_manifest_keys {
@@ -1011,6 +1012,25 @@ async fn versioning_status(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<(Str
     })
 }
 
+/// Manifest keys with a delete marker anywhere in their version history, in
+/// the selected groups. A delete marker that is no longer the latest version
+/// means the manifest was deleted and written again (for example deleted,
+/// then re-drained after CloudWatch had expired part of the window): the
+/// current manifest then validates against the rewritten objects, and only
+/// the earlier version shows what was lost (Codex R16).
+fn deleted_manifest_keys(
+    vs: BTreeMap<String, Vec<VersionInfo>>,
+    selector: &GroupSelector,
+) -> Vec<String> {
+    vs.into_iter()
+        .filter(|(_, vs)| vs.iter().any(|v| v.delete_marker))
+        .map(|(k, _)| k)
+        // In scope only: a deleted key of an unselected group is not this
+        // audit's finding.
+        .filter(|k| parse_manifest_key_log_group(k).is_none_or(|g| selector.matches(&g)))
+        .collect()
+}
+
 pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
     let bucket = global.require_bucket()?;
     let selector = match &args.log_group {
@@ -1066,16 +1086,9 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             .push(ManifestRef { key, window });
     }
 
-    let deleted_manifest_keys: Vec<String> = if let Some(vs) = manifest_versions {
-        vs.into_iter()
-            .filter(|(_, vs)| vs.iter().any(|v| v.is_latest && v.delete_marker))
-            .map(|(k, _)| k)
-            // In scope only: a deleted key of an unselected group is not this
-            // audit's finding.
-            .filter(|k| parse_manifest_key_log_group(k).is_none_or(|g| selector.matches(&g)))
-            .collect()
-    } else {
-        Vec::new()
+    let deleted_manifest_keys: Vec<String> = match manifest_versions {
+        Some(vs) => deleted_manifest_keys(vs, &selector),
+        None => Vec::new(),
     };
     if groups.is_empty() && unparsed.is_empty() && deleted_manifest_keys.is_empty() {
         // A mistyped --prefix / --account / --log-group must not read as
@@ -1208,6 +1221,36 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
 mod tests {
     use super::*;
     use s4logs_drain::{DRAIN_VERSION, MANIFEST_VERSION, ManifestObject};
+
+    #[test]
+    fn a_manifest_deleted_then_rewritten_is_a_deleted_manifest_finding() {
+        let v = |id: &str, latest: bool, dm: bool| VersionInfo {
+            version_id: id.into(),
+            etag: if dm { String::new() } else { "e".into() },
+            size: if dm { 0 } else { 10 },
+            is_latest: latest,
+            delete_marker: dm,
+        };
+        let key = |g: &str| s4logs_core::layout::manifest_key("s4logs", "1", g, 0, 3_600_000);
+        let mut vs = BTreeMap::new();
+        // Deleted, then re-drained: the delete marker is no longer latest.
+        vs.insert(
+            key("/a"),
+            vec![
+                v("3", true, false),
+                v("2", false, true),
+                v("1", false, false),
+            ],
+        );
+        // Plainly deleted.
+        vs.insert(key("/b"), vec![v("2", true, true), v("1", false, false)]);
+        // Overwritten in place only (no delete marker): not this finding.
+        vs.insert(key("/c"), vec![v("2", true, false), v("1", false, false)]);
+        // Out of the selected groups.
+        vs.insert(key("/x"), vec![v("2", true, true)]);
+        let got = deleted_manifest_keys(vs, &GroupSelector::parse("/[abc]").unwrap());
+        assert_eq!(got, vec![key("/a"), key("/b")]);
+    }
 
     const D: i64 = 1_717_545_600_000; // 2024-06-05T00:00:00Z
     const H: i64 = 3_600_000;

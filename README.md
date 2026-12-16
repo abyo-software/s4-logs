@@ -210,6 +210,10 @@ manifest exists but cannot be read is re-drained only if it has no data
 object yet; otherwise it is refused (see exit code 3).
 SIGTERM aborts even a mid-window tick safely — manifests are written only
 on window completion, so an interrupted window is simply re-drained.
+That re-drain rewrites the window's object names with what CloudWatch holds
+at that time; a window with data objects but no manifest is not refused (it
+is how interrupted windows resume), so never delete a manifest to force a
+re-drain: use `--reconcile`, or a new `--prefix`.
 
 `--metrics-addr` serves `/health`, `/ready` (503 until the first
 successful tick) and Prometheus `/metrics`

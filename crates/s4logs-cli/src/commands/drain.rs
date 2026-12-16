@@ -502,6 +502,15 @@ fn retention_lines(plan: &RetentionPlan, apply_requested: bool) -> Vec<String> {
             plan.conflicting_windows.len(),
             plan.log_group
         ));
+    } else if !plan.unreadable_windows.is_empty() {
+        lines.push(format!(
+            "  REFUSED (fail-closed): nothing changed. {} manifest(s) of this group exist \
+             but cannot be read (first: {} .. {}). Run s4logs audit-archive --log-group {:?}.",
+            plan.unreadable_windows.len(),
+            fmt_ts(plan.unreadable_windows[0].start_ms),
+            fmt_ts(plan.unreadable_windows[0].end_ms),
+            plan.log_group
+        ));
     } else if !plan.allowed() {
         lines.push(
             "  REFUSED (fail-closed): nothing changed. Drain these windows first:".to_owned(),
@@ -670,6 +679,7 @@ mod tests {
             }],
             missing_windows: missing,
             conflicting_windows: Vec::new(),
+            unreadable_windows: Vec::new(),
             applied,
         }
     }

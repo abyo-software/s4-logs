@@ -6,9 +6,10 @@
 //! The 2026-06-10 real-AWS experiment measured a **3–5.5 minute** lag before
 //! backdated events appear in `FilterLogEvents` (agents can deliver much
 //! later). A window drained inside that lag gets a manifest, and manifests
-//! are skipped on re-runs — so the stragglers never reach the archive. The
-//! manual baseline is "delete the manifest and re-drain" (README
-//! §Limitations); reconcile automates the repair without deleting anything.
+//! are skipped on re-runs — so the stragglers never reach the archive.
+//! Reconcile repairs that without deleting anything. (Deleting the manifest
+//! and re-draining is not a safe substitute: the re-drain rewrites the
+//! window's objects with what CloudWatch still holds.)
 //!
 //! # What a reconcile run does
 //!
@@ -225,7 +226,8 @@ pub enum ReconcileError {
     Corrupt { key: String, message: String },
     #[error(
         "window starting {window_start_ms} already has {max} reconcile attempts (limit 99); \
-         delete the manifest and re-drain instead"
+         to archive it again, drain under a new --prefix (do not delete the manifest and \
+         re-drain: that rewrites the archived objects with what CloudWatch still holds)"
     )]
     TooManyAttempts { window_start_ms: i64, max: u32 },
 }
@@ -451,7 +453,23 @@ impl ReconcileJob {
             }
         }
 
-        let attempt = next_attempt(&manifest);
+        // Fail-closed: a listing error stops the window (nothing written).
+        let stored = self
+            .drain
+            .sink
+            .list_keys(&format!(
+                "{}dt={}/{}-",
+                s4logs_core::layout::data_group_prefix(
+                    self.drain.sink.key_prefix(),
+                    &opts.account,
+                    &opts.log_group
+                ),
+                s4logs_core::layout::date_from_ts_ms(w.start_ms),
+                w.start_ms
+            ))
+            .await
+            .map_err(DrainError::from)?;
+        let attempt = next_attempt(&manifest, stored.iter().map(String::as_str));
         if attempt > 99 {
             return Err(ReconcileError::TooManyAttempts {
                 window_start_ms: w.start_ms,
@@ -594,12 +612,15 @@ fn decode_object(obj: &ManifestObject, body: &[u8]) -> Result<Vec<u8>, Reconcile
 }
 
 /// Next free reconcile attempt for a window: 1 + the highest
-/// `-r{attempt:02}{seq:04}` suffix among the manifest's object names (base
+/// `-r{attempt:02}{seq:04}` suffix among the manifest's object names and the
+/// window's stored data keys (`stored`), so an earlier attempt whose data PUT
+/// succeeded but whose manifest update failed is never overwritten (base
 /// `{seq:06}` names never match — they have no `r`).
-fn next_attempt(m: &Manifest) -> u32 {
+fn next_attempt<'a>(m: &'a Manifest, stored: impl IntoIterator<Item = &'a str>) -> u32 {
     let mut max_attempt = 0u32;
-    for obj in &m.objects {
-        let Some(base) = obj.data_key.rsplit('/').next() else {
+    let keys = m.objects.iter().map(|o| o.data_key.as_str()).chain(stored);
+    for key in keys {
+        let Some(base) = key.rsplit('/').next() else {
             continue;
         };
         let Some(name) = base.strip_suffix(s4logs_core::layout::DATA_SUFFIX) else {
@@ -780,6 +801,37 @@ mod tests {
         let r = err.overlap_refusal().expect("typed overlap refusal");
         assert_eq!(r.existing_window_lengths(), vec![crate::window::DAY_MS]);
         assert_eq!(fx.sink.keys(), keys_before);
+    }
+
+    /// Codex R16 High 3: an earlier reconcile whose data PUT succeeded but
+    /// whose manifest update failed left an unrecorded `-r01…` object. The
+    /// next attempt number must skip it instead of overwriting it.
+    #[tokio::test]
+    async fn unrecorded_reconcile_object_is_not_overwritten() {
+        let fx = Fixture::new();
+        fx.drain(base_events(), opts()).await;
+        let orphan = format!(
+            "{}dt={}/{DAY0}-r010000.jsonl.zst",
+            s4logs_core::layout::data_group_prefix("s4logs", ACCT, GROUP),
+            s4logs_core::layout::date_from_ts_ms(DAY0)
+        );
+        fx.sink
+            .insert(orphan.clone(), Bytes::from_static(b"earlier attempt"));
+        let report = fx
+            .reconcile_job(with_late(base_events(), 1), opts())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(report.appended, 1);
+        assert_eq!(&fx.sink.get(&orphan).unwrap()[..], b"earlier attempt");
+        let after = fx.manifest(W0).await;
+        assert!(
+            after.objects[1]
+                .data_key
+                .contains(&format!("/{DAY0}-r020000.jsonl.zst")),
+            "{}",
+            after.objects[1].data_key
+        );
     }
 
     #[tokio::test]
@@ -1109,19 +1161,23 @@ mod tests {
             min_ts: 0,
             max_ts: 0,
         };
-        assert_eq!(next_attempt(&m), 1, "empty manifest starts at attempt 1");
+        assert_eq!(
+            next_attempt(&m, []),
+            1,
+            "empty manifest starts at attempt 1"
+        );
         m.objects
             .push(obj("p/data/dt=2024-06-05/100-000000.jsonl.zst"));
         m.objects
             .push(obj("p/data/dt=2024-06-05/100-000001.jsonl.zst"));
-        assert_eq!(next_attempt(&m), 1, "base names never count");
+        assert_eq!(next_attempt(&m, []), 1, "base names never count");
         m.objects
             .push(obj("p/data/dt=2024-06-05/100-r010000.jsonl.zst"));
         m.objects
             .push(obj("p/data/dt=2024-06-05/100-r010001.jsonl.zst"));
-        assert_eq!(next_attempt(&m), 2);
+        assert_eq!(next_attempt(&m, []), 2);
         m.objects
             .push(obj("p/data/dt=2024-06-05/100-r070003.jsonl.zst"));
-        assert_eq!(next_attempt(&m), 8);
+        assert_eq!(next_attempt(&m, []), 8);
     }
 }

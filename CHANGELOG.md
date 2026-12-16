@@ -121,7 +121,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - If you ever did, stop `--apply-retention` (and any manual CloudWatch retention change) for that group until `audit-archive` is clean.
   - Need a different window? Drain it under a new `--prefix`; the old archive stays readable with `--prefix <old>`.
 
-  Not fixed: archives that already have overlapping manifests are not
+  - the retention gate also refuses while any other manifest of the group
+    (newer than the cutoff, or of another grid) exists but cannot be read
+    (`RetentionPlan::unreadable_windows`): the applied policy keeps
+    expiring events as they age into such a window.
+  - reconcile picks its next `-rNN` attempt number from the window's stored
+    data objects as well as the manifest, so an earlier attempt whose
+    manifest update failed is not overwritten. The "too many reconcile
+    attempts" error no longer suggests deleting the manifest and
+    re-draining.
+  - `audit-archive` reports a manifest key with a delete marker anywhere in
+    its version history (deleted and later written again included), not
+    only a latest delete marker.
+
+  Not fixed: a window with data objects but no manifest is drained again
+  (that is how an interrupted window resumes), so a manifest deleted by
+  hand still lets a re-drain rewrite that window's objects with what
+  CloudWatch holds; never delete a manifest to force a re-drain. The
+  retention gate trusts a valid manifest's claims without checking that
+  the claimed objects still exist with the recorded ETag
+  (`audit-archive` does). A refused retention plan under
+  `--apply-retention` still exits 0. Archives that already have overlapping manifests are not
   repaired (`s4logs report` shows them as `overlapping_windows`; their data
   objects may already have been overwritten). The guard is LIST-then-write,
   so two drains of the same group with different `--window` started at the
