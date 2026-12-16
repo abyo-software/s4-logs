@@ -558,40 +558,81 @@ fn on_grid(w: &Window, keep_ms: i64) -> bool {
 /// manifest's claims, so any such difference means the window was archived
 /// again over earlier data (for example a pre-fix release re-draining over
 /// an unreadable manifest after CloudWatch had expired part of the window).
-/// Older versions that do not decode claim nothing and are skipped (Codex R17).
+/// Older versions that cannot be verified are reported by [`older_version`].
 pub fn history_conflicts(
     manifest_key: &str,
     current: &Manifest,
     older: &[(String, Manifest)],
 ) -> Vec<String> {
-    let now: BTreeMap<&str, Option<String>> = current
+    // A claim is the recorded (ETag, length, CRC32C) of a data key.
+    type Claim = (Option<String>, u64, u32);
+    let claim = |o: &s4logs_drain::ManifestObject| -> Claim {
+        (o.etag.as_deref().map(norm_etag), o.body_len, o.crc32c)
+    };
+    let show = |c: &Claim| {
+        format!(
+            "ETag {} length {} crc32c {}",
+            c.0.as_deref().unwrap_or("none"),
+            c.1,
+            c.2
+        )
+    };
+    let now: BTreeMap<&str, Claim> = current
         .objects
         .iter()
-        .map(|o| (o.data_key.as_str(), o.etag.as_deref().map(norm_etag)))
+        .map(|o| (o.data_key.as_str(), claim(o)))
         .collect();
     let mut out = Vec::new();
     for (vid, m) in older {
         for o in &m.objects {
-            let was = o.etag.as_deref().map(norm_etag);
+            let was = claim(o);
             match now.get(o.data_key.as_str()) {
                 None => out.push(format!(
-                    "{manifest_key} version {vid} claimed {} (ETag {}), which the current \
-                     manifest no longer claims",
+                    "{manifest_key} version {vid} claimed {} ({}), which the current manifest \
+                     no longer claims",
                     o.data_key,
-                    was.as_deref().unwrap_or("none")
+                    show(&was)
                 )),
                 Some(cur) if *cur != was => out.push(format!(
-                    "{manifest_key} version {vid} claimed {} with ETag {}; the current manifest \
-                     records ETag {}",
+                    "{manifest_key} version {vid} claimed {} with {}; the current manifest \
+                     records {}",
                     o.data_key,
-                    was.as_deref().unwrap_or("none"),
-                    cur.as_deref().unwrap_or("none")
+                    show(&was),
+                    show(cur)
                 )),
                 Some(_) => {}
             }
         }
     }
     out
+}
+
+/// Decode one older version of the manifest at `manifest_key` for
+/// [`history_conflicts`]. A version that does not decode, belongs to another
+/// account / group / window, or is internally inconsistent cannot be
+/// verified, which is itself a finding (Codex R18): `Err(finding)`.
+pub fn older_version(
+    current: &Manifest,
+    data_prefix: &str,
+    manifest_key: &str,
+    version_id: &str,
+    body: &[u8],
+) -> Result<Manifest, String> {
+    let fail =
+        |why: String| format!("{manifest_key} version {version_id} cannot be verified ({why})");
+    let m = Manifest::from_json_bytes(body).map_err(|e| fail(e.to_string()))?;
+    if m.account != current.account
+        || m.log_group != current.log_group
+        || m.window_start_ms != current.window_start_ms
+        || m.window_end_ms != current.window_end_ms
+    {
+        return Err(fail("contents do not match the key".to_owned()));
+    }
+    let problems = manifest_problems(&m, data_prefix);
+    if !problems.is_empty() {
+        return Err(fail(problems.join("; ")));
+    }
+    Ok(m)
 }
 
 pub fn manifest_problems(m: &Manifest, data_prefix: &str) -> Vec<String> {
@@ -1229,13 +1270,15 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
                                 .await
                                 .with_context(|| format!("reading s3://{bucket}/{} {vid}", r.key))?
                                 .into_bytes();
-                            if let Ok(om) = Manifest::from_json_bytes(&body)
-                                && om.account == m.account
-                                && om.log_group == m.log_group
-                                && om.window_start_ms == m.window_start_ms
-                                && om.window_end_ms == m.window_end_ms
-                            {
-                                older.push((vid.to_owned(), om));
+                            match older_version(
+                                &m,
+                                &data_group_prefix(&global.prefix, account, log_group),
+                                &r.key,
+                                vid,
+                                &body,
+                            ) {
+                                Ok(om) => older.push((vid.to_owned(), om)),
+                                Err(finding) => report.manifest_history_conflicts.push(finding),
                             }
                         }
                         report
@@ -1415,6 +1458,62 @@ mod tests {
         assert!(history_conflicts("mk", &reconciled, &[("v1".into(), older.clone())]).is_empty());
         // Same bytes rewritten (manifest restored from a previous version).
         assert!(history_conflicts("mk", &older, &[("v1".into(), older.clone())]).is_empty());
+
+        // Codex R18: same key and ETag but another length or CRC32C.
+        let mut shorter = older.clone();
+        shorter.objects[0].body_len = 0;
+        let got = history_conflicts("mk", &shorter, &[("v1".into(), older.clone())]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let mut other_crc = older.clone();
+        other_crc.objects[0].crc32c = 7;
+        assert_eq!(
+            history_conflicts("mk", &other_crc, &[("v1".into(), older.clone())]).len(),
+            1
+        );
+    }
+
+    /// Codex R18: an older manifest version that cannot be verified is a
+    /// finding, not silently skipped.
+    #[test]
+    fn unverifiable_older_manifest_versions_are_findings() {
+        let w = Window {
+            start_ms: D,
+            end_ms: D + H,
+        };
+        let current = manifest(w, &[(key(D, 0), "e1")]);
+        let ok = current.to_json_bytes().unwrap();
+        assert!(older_version(&current, PFX_GROUP, "mk", "v1", &ok).is_ok());
+        let e = older_version(&current, PFX_GROUP, "mk", "v1", b"{").unwrap_err();
+        assert!(
+            e.contains("mk version v1") && e.contains("cannot be verified"),
+            "{e}"
+        );
+        let other = Manifest {
+            log_group: "/other".into(),
+            ..current.clone()
+        };
+        assert!(
+            older_version(
+                &current,
+                PFX_GROUP,
+                "mk",
+                "v1",
+                &other.to_json_bytes().unwrap()
+            )
+            .is_err()
+        );
+        let mut bad = current.clone();
+        bad.record_count = 99; // inconsistent with its objects
+        assert!(
+            older_version(
+                &current,
+                PFX_GROUP,
+                "mk",
+                "v1",
+                &bad.to_json_bytes().unwrap()
+            )
+            .is_err()
+        );
     }
 
     fn manifest(win: Window, objs: &[(String, &str)]) -> Manifest {

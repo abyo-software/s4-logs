@@ -50,7 +50,8 @@ pub struct RetentionPlan {
     /// overwritten). Must be empty to proceed, whatever the cutoff.
     pub conflicting_windows: Vec<Window>,
     /// Other manifest windows of the group (newer than the cutoff, or of
-    /// another grid) whose manifest exists but cannot be read. Must be empty
+    /// another grid) whose listed manifest cannot be read (or is gone by the
+    /// time it is fetched). Must be empty
     /// to proceed: once applied, the policy keeps expiring events as they
     /// age into those windows.
     pub unreadable_windows: Vec<Window>,
@@ -185,8 +186,8 @@ pub async fn plan_retention(
             w.end_ms,
         );
         let ok = match manifests.get(&key).await? {
-            // Listed but gone by now: nothing to read, nothing claimed.
-            None => true,
+            // Listed but gone by now: proves nothing (fail-closed).
+            None => false,
             Some(bytes) => {
                 manifest_covers_window(&bytes, &req.account, &req.log_group, w.start_ms, w.end_ms)
             }
@@ -493,6 +494,55 @@ mod tests {
         assert!(!plan.allowed(), "{plan:?}");
         assert_eq!(plan.unreadable_windows, vec![recent]);
         assert!(plan.missing_windows.is_empty());
+    }
+
+    /// Codex R18 High: a manifest that LIST returned but GET no longer finds
+    /// (deleted in between) is not proof of anything: it blocks the gate.
+    #[tokio::test]
+    async fn listed_then_vanished_manifest_blocks_the_gate() {
+        struct Vanishing(MemoryManifestStore, Window);
+        #[async_trait::async_trait]
+        impl ManifestStore for Vanishing {
+            async fn exists(&self, key: &str) -> Result<bool, crate::manifest::ManifestError> {
+                self.0.exists(key).await
+            }
+            async fn get(
+                &self,
+                key: &str,
+            ) -> Result<Option<Bytes>, crate::manifest::ManifestError> {
+                let w = self.1;
+                if key == manifest_key(PREFIX, ACCT, GROUP, w.start_ms, w.end_ms) {
+                    return Ok(None);
+                }
+                self.0.get(key).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                body: Bytes,
+            ) -> Result<(), crate::manifest::ManifestError> {
+                self.0.put(key, body).await
+            }
+            async fn list(
+                &self,
+                prefix: &str,
+            ) -> Result<Vec<String>, crate::manifest::ManifestError> {
+                self.0.list(prefix).await
+            }
+        }
+        let now = DAY0 + 10 * DAY_MS;
+        let required = windows_covering(DAY0, DAY0 + 3 * DAY_MS, HOUR_MS).unwrap();
+        let inner = MemoryManifestStore::new();
+        seed(&inner, &required).await;
+        let recent = Window {
+            start_ms: now - DAY_MS,
+            end_ms: now - DAY_MS + HOUR_MS,
+        };
+        seed(&inner, &[recent]).await;
+        let store = Vanishing(inner, recent);
+        let plan = plan_retention(&store, PREFIX, &req(7, now)).await.unwrap();
+        assert!(!plan.allowed(), "{plan:?}");
+        assert_eq!(plan.unreadable_windows, vec![recent]);
     }
 
     #[tokio::test]

@@ -162,7 +162,8 @@ s4logs drain --log-group /aws/lambda/payments \
 
 # Whole-account sweeps: --log-group takes a glob, or use --all. Per-group
 # failures are reported and skipped; exit code 1 if any group failed
-# (3 if every failure was an overlapping---window refusal, see Exit codes).
+# (3 if every unsuccessful group was refused: an overlapping --window grid
+# or an unreadable manifest over existing data objects; see Exit codes).
 s4logs drain --all --bucket my-archive-bucket --group-concurrency 2
 
 # Big backlogs: page each window's streams in parallel shards and watch

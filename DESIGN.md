@@ -343,7 +343,10 @@ data/index/manifest しか書かない)。
   fail-closed gate (`plan_retention` → `enforce_retention`) を実行。
 - **shutdown**: SIGTERM / ctrl-c で in-flight tick を **abort してよい**。
   manifest は window 完了時にのみ書かれ、data object 名は決定的なので、
-  中断された window は次 tick で安全に再 drain される (重複も欠損もない)。
+  中断された window は次 tick で再 drain される。ただし再 drain は同じ object 名を
+  その時点の CloudWatch の内容で書き直す: 途中まで書いた object より後ろの seq が
+  残ることや、CloudWatch 側で期限切れになった event が欠けることはありうる
+  (manifest の無い window は拒否しない。README 参照)。
   「現在 window を完走してから exit」はしない (シンプルさ優先、正しさは
   冪等性が既に担保)。
 - **失敗方針**: group 失敗は log + counter で継続 (drain_groups と同じ)。

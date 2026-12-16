@@ -104,7 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`RetentionPlan::conflicting_windows`): after
     upgrading, a `drain --apply-retention` job covering a damaged range
     exits 3 and no longer calls `PutRetentionPolicy` until the archive is
-    repaired. A
+    repaired (a retention policy applied earlier stays in effect: check and
+    lengthen or remove it before repairing). A
     damaged group whose overwriting run left no manifest is not detected
     this way: run `s4logs audit-archive` before any retention change.
   - new read-only `s4logs audit-archive` (exit 4 on findings) lists
@@ -134,7 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     its version history (deleted and later written again included), not
     only a latest delete marker. It also compares the claims of every older version of a current
     manifest with the current ones and reports any it no longer makes
-    (needs `s3:GetObjectVersion`).
+    (needs `s3:GetObjectVersion`); an older version that cannot be verified
+    is reported as well. Claims compare ETag, length and CRC32C.
 
   Not fixed: a window with data objects but no manifest is drained again
   (that is how an interrupted window resumes), so a manifest deleted by
@@ -143,7 +145,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retention gate trusts a valid manifest's claims without checking that
   the claimed objects still exist with the recorded ETag
   (`audit-archive` does). A refused retention plan under
-  `--apply-retention` still exits 0. Archives that already have overlapping manifests are not
+  `--apply-retention` still exits 0. A reconcile retry after a failed
+  manifest update writes the late events again under the next attempt
+  name (no loss; `grep` / `restore` may return them twice). Archives that already have overlapping manifests are not
   repaired (`s4logs report` shows them as `overlapping_windows`; their data
   objects may already have been overwritten). The guard is LIST-then-write,
   so two drains of the same group with different `--window` started at the

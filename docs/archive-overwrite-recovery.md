@@ -33,8 +33,14 @@ rewritten objects; only the earlier version shows what was lost). It also compar
 current one: a data key an older version claimed that the current one no
 longer claims, or claims with another ETag, is a finding (the window was
 archived again over earlier data, for example by a release before 1.4.0
-re-draining over an unreadable manifest). This reads older manifest
-versions, so it also needs `s3:GetObjectVersion`. A clean result cannot rule out an overwrite hidden
+re-draining over an unreadable manifest). An older version that cannot be
+verified (does not decode, belongs to another window, or is inconsistent)
+is a finding too. This reads older manifest versions, so it also needs
+`s3:GetObjectVersion`. After you repaired an unreadable manifest by
+restoring its previous version, the unreadable version stays in the
+history and keeps being reported; once you have checked that it is the
+unreadable one, delete only that noncurrent version
+(`aws s3api delete-object --bucket B --key K --version-id <that version>`). A clean result cannot rule out an overwrite hidden
 by a manifest that left no trace: one deleted while the bucket was not
 versioned, or whose versions and delete markers were removed for good
 (lifecycle rules, `--version-id` deletes). For each affected group it reports:
@@ -51,8 +57,13 @@ Until the group is clean, **do not shorten its CloudWatch retention** (no
 remaining copy. The 1.4.0 drain refuses (exit 3) when a window it would
 drain overlaps manifests of another window size, and the retention gate
 refuses while the group has any such overlapping manifests, whatever the
-cutoff. So retention jobs for the group stop on their own after the
-upgrade. **It does not catch every damaged
+cutoff. So retention jobs for the group stop calling `PutRetentionPolicy`
+after the upgrade. **That does not undo a policy that is already active:**
+a retention applied earlier (for example by 1.3.0) keeps expiring events.
+Before any repair, check the group's current retention
+(`aws logs describe-log-groups --log-group-name-prefix G`) and, while you
+repair, remove it (`aws logs delete-retention-policy --log-group-name G`)
+or lengthen it so CloudWatch keeps the damaged range. **It does not catch every damaged
 group.** If the overwriting run failed before it wrote its manifest, or its
 manifest was removed later, the original manifest looks valid, the drain
 skips it and the retention gate can pass. Run `audit-archive` on every
