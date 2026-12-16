@@ -1,5 +1,5 @@
 //! `s4logs audit-archive` — read-only check for archives damaged by a
-//! re-drain on a different `--window` grid (CHANGELOG, Unreleased).
+//! re-drain on a different `--window` grid (CHANGELOG, 1.4.0).
 //!
 //! Data objects are named `{window_start_ms}-{seq}` without the window end,
 //! so before the overlap refusal a drain / reconcile / follow on another

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-16
+
 ### Fixed
 
 - **`s4logs report` double-counted re-drained data, and its coverage and
