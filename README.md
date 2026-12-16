@@ -206,11 +206,12 @@ that arrived after the drain (same event-identity dedup as
 lose repair coverage; a restart's first tick re-checks manifests from
 group creation — cheap when the archive is complete (manifest reads
 only), and any window found *without* a manifest is re-drained
-through CloudWatch, which is exactly the recovery you want. A window whose
+through CloudWatch (complete only while CloudWatch still holds the whole
+window). A window whose
 manifest exists but cannot be read is re-drained only if it has no data
 object yet; otherwise it is refused (see exit code 3).
-SIGTERM aborts even a mid-window tick safely — manifests are written only
-on window completion, so an interrupted window is simply re-drained.
+SIGTERM aborts even a mid-window tick — manifests are written only on
+window completion, so an interrupted window is re-drained on restart.
 That re-drain rewrites the window's object names with what CloudWatch holds
 at that time; a window with data objects but no manifest is not refused (it
 is how interrupted windows resume), so never delete a manifest to force a

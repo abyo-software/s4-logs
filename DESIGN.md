@@ -353,8 +353,8 @@ data/index/manifest しか書かない)。
   その時点の CloudWatch の内容で書き直す: 途中まで書いた object より後ろの seq が
   残ることや、CloudWatch 側で期限切れになった event が欠けることはありうる
   (manifest の無い window は拒否しない。README 参照)。
-  「現在 window を完走してから exit」はしない (シンプルさ優先、正しさは
-  冪等性が既に担保)。
+  「現在 window を完走してから exit」はしない (シンプルさ優先。再 drain が
+  完全なのは CloudWatch が window 全体を保持している間だけ)。
 - **失敗方針**: group 失敗は log + counter で継続 (drain_groups と同じ)。
   tick 全体の失敗でも daemon は次 tick へ (fatal は起動時 config error のみ)。
 

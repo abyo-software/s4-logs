@@ -54,9 +54,10 @@
 //! whole-tick failures (e.g. discovery) never stop the daemon. The only
 //! fatal errors are start-up option errors ([`FollowOptions::validate`]).
 //! On shutdown the in-flight tick is **aborted**, deliberately: manifests
-//! are written only when a window completes and data object names are
-//! deterministic, so an interrupted window is safely re-drained on the next
-//! start — no duplicates, no gaps (DESIGN.md §15.1).
+//! are written only when a window completes, so an interrupted window is
+//! re-drained on the next start under the same object names, with what
+//! CloudWatch holds then. That is complete only while CloudWatch still has
+//! the whole window (DESIGN.md §15.1).
 
 use std::collections::HashMap;
 use std::future::Future;

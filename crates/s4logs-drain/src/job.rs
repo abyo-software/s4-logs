@@ -849,7 +849,8 @@ impl DrainJob {
                 format!("{detail} ({} bytes)", bytes.len())
             }
             Ok(m) => format!(
-                "decodes, but is the manifest of account {:?} / log group {:?} / window                  [{}, {})",
+                "decodes, but is the manifest of account {:?} / log group {:?} / window \
+                 [{}, {})",
                 m.account, m.log_group, m.window_start_ms, m.window_end_ms
             ),
         };
@@ -1604,6 +1605,10 @@ mod tests {
             assert!(
                 matches!(err.refusal(), Some(Refusal::UnreadableManifest(_))),
                 "{err}"
+            );
+            assert!(
+                !err.to_string().contains("  "),
+                "no stray runs of spaces: {err}"
             );
             assert_eq!(before, snapshot(&sink));
             assert_eq!(manifests.get(&mkey).await.unwrap().unwrap(), bad);
