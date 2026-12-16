@@ -132,7 +132,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     re-draining.
   - `audit-archive` reports a manifest key with a delete marker anywhere in
     its version history (deleted and later written again included), not
-    only a latest delete marker.
+    only a latest delete marker. It also compares the claims of every older version of a current
+    manifest with the current ones and reports any it no longer makes
+    (needs `s3:GetObjectVersion`).
 
   Not fixed: a window with data objects but no manifest is drained again
   (that is how an interrupted window resumes), so a manifest deleted by

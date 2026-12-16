@@ -195,6 +195,9 @@ pub struct AuditReport {
     /// buckets): a deleted manifest can hide an overwrite, so it is a
     /// finding. An unversioned bucket cannot show deleted manifests.
     pub deleted_manifest_keys: Vec<String>,
+    /// Claims made by older versions of a current manifest that the current
+    /// version no longer makes (versioned buckets; see [`history_conflicts`]).
+    pub manifest_history_conflicts: Vec<String>,
 }
 
 impl AuditReport {
@@ -202,6 +205,7 @@ impl AuditReport {
         self.affected_groups().next().is_some()
             || !self.unparsed_manifest_keys.is_empty()
             || !self.deleted_manifest_keys.is_empty()
+            || !self.manifest_history_conflicts.is_empty()
     }
 
     fn affected_groups(&self) -> impl Iterator<Item = &GroupAudit> {
@@ -548,6 +552,48 @@ fn on_grid(w: &Window, keep_ms: i64) -> bool {
 /// problem makes the manifest unverifiable: duplicate data keys would mask
 /// each other in the analysis, and a record total that does not match its
 /// objects means the object list cannot be trusted.
+/// Claims of older versions of a manifest key that the current manifest no
+/// longer makes: a data key it no longer lists, or lists with another ETag.
+/// Reconcile only adds objects and the drain never rewrites a valid
+/// manifest's claims, so any such difference means the window was archived
+/// again over earlier data (for example a pre-fix release re-draining over
+/// an unreadable manifest after CloudWatch had expired part of the window).
+/// Older versions that do not decode claim nothing and are skipped (Codex R17).
+pub fn history_conflicts(
+    manifest_key: &str,
+    current: &Manifest,
+    older: &[(String, Manifest)],
+) -> Vec<String> {
+    let now: BTreeMap<&str, Option<String>> = current
+        .objects
+        .iter()
+        .map(|o| (o.data_key.as_str(), o.etag.as_deref().map(norm_etag)))
+        .collect();
+    let mut out = Vec::new();
+    for (vid, m) in older {
+        for o in &m.objects {
+            let was = o.etag.as_deref().map(norm_etag);
+            match now.get(o.data_key.as_str()) {
+                None => out.push(format!(
+                    "{manifest_key} version {vid} claimed {} (ETag {}), which the current \
+                     manifest no longer claims",
+                    o.data_key,
+                    was.as_deref().unwrap_or("none")
+                )),
+                Some(cur) if *cur != was => out.push(format!(
+                    "{manifest_key} version {vid} claimed {} with ETag {}; the current manifest \
+                     records ETag {}",
+                    o.data_key,
+                    was.as_deref().unwrap_or("none"),
+                    cur.as_deref().unwrap_or("none")
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+    out
+}
+
 pub fn manifest_problems(m: &Manifest, data_prefix: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut keys = BTreeSet::new();
@@ -635,9 +681,21 @@ pub fn report_lines(r: &AuditReport) -> Vec<String> {
             l.push(format!("    {k}"));
         }
     }
+    if !r.manifest_history_conflicts.is_empty() {
+        l.push(format!(
+            "  MANIFEST HISTORY (an older version of a current manifest claimed data the \
+             current one no longer claims: the window was archived again over earlier data; \
+             the earlier bytes may be in older object versions): {}",
+            r.manifest_history_conflicts.len()
+        ));
+        for c in &r.manifest_history_conflicts {
+            l.push(format!("    {c}"));
+        }
+    }
     if affected.is_empty()
         && r.unparsed_manifest_keys.is_empty()
         && r.deleted_manifest_keys.is_empty()
+        && r.manifest_history_conflicts.is_empty()
     {
         l.push("  clean: no overlapping manifest windows and no overwritten objects".to_owned());
         return l;
@@ -1086,8 +1144,8 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
             .push(ManifestRef { key, window });
     }
 
-    let deleted_manifest_keys: Vec<String> = match manifest_versions {
-        Some(vs) => deleted_manifest_keys(vs, &selector),
+    let deleted_manifest_keys: Vec<String> = match &manifest_versions {
+        Some(vs) => deleted_manifest_keys(vs.clone(), &selector),
         None => Vec::new(),
     };
     if groups.is_empty() && unparsed.is_empty() && deleted_manifest_keys.is_empty() {
@@ -1110,6 +1168,7 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
         groups: Vec::new(),
         unparsed_manifest_keys: unparsed,
         deleted_manifest_keys,
+        manifest_history_conflicts: Vec::new(),
     };
     for ((account, log_group), refs) in &groups {
         let mut manifests = Vec::with_capacity(refs.len());
@@ -1139,6 +1198,49 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
                         &data_group_prefix(&global.prefix, account, log_group),
                     );
                     if problems.is_empty() {
+                        // Versioned bucket: compare the claims of every older
+                        // version of this key with the current ones.
+                        let older_ids: Vec<&str> = manifest_versions
+                            .as_ref()
+                            .and_then(|vs| vs.get(&r.key))
+                            .into_iter()
+                            .flatten()
+                            .filter(|v| !v.is_latest && !v.delete_marker)
+                            .map(|v| v.version_id.as_str())
+                            .collect();
+                        let mut older = Vec::new();
+                        for vid in older_ids {
+                            let body = s3
+                                .get_object()
+                                .bucket(&bucket)
+                                .key(&r.key)
+                                .version_id(vid)
+                                .send()
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "GetObject s3://{bucket}/{} version {vid} \
+                                         (s3:GetObjectVersion is required)",
+                                        r.key
+                                    )
+                                })?
+                                .body
+                                .collect()
+                                .await
+                                .with_context(|| format!("reading s3://{bucket}/{} {vid}", r.key))?
+                                .into_bytes();
+                            if let Ok(om) = Manifest::from_json_bytes(&body)
+                                && om.account == m.account
+                                && om.log_group == m.log_group
+                                && om.window_start_ms == m.window_start_ms
+                                && om.window_end_ms == m.window_end_ms
+                            {
+                                older.push((vid.to_owned(), om));
+                            }
+                        }
+                        report
+                            .manifest_history_conflicts
+                            .extend(history_conflicts(&r.key, &m, &older));
                         manifests.push((r.window, Some(m)));
                     } else {
                         unreadable.push(format!("{} ({})", r.key, problems.join("; ")));
@@ -1187,6 +1289,17 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
                 "{deleted} deleted manifest(s) of this group (inspect their previous versions)"
             ));
         }
+        let history = report
+            .manifest_history_conflicts
+            .iter()
+            .filter(|c| c.starts_with(&group_prefix))
+            .count();
+        if history > 0 {
+            g.repair_blockers.push(format!(
+                "{history} claim(s) of older manifest versions that the current manifests no \
+                 longer make (inspect those versions)"
+            ));
+        }
         report.groups.push(g);
     }
 
@@ -1207,9 +1320,10 @@ pub async fn run(global: &GlobalArgs, args: &AuditArchiveArgs) -> Result<()> {
     if report.has_findings() {
         return Err(AuditFindings(format!(
             "findings reported above: {affected} affected log group(s), {} unparseable \
-             manifest key(s), {} deleted manifest(s)",
+             manifest key(s), {} deleted manifest(s), {} manifest history conflict(s)",
             report.unparsed_manifest_keys.len(),
-            report.deleted_manifest_keys.len()
+            report.deleted_manifest_keys.len(),
+            report.manifest_history_conflicts.len()
         ))
         .into());
     }
@@ -1267,6 +1381,40 @@ mod tests {
 
     fn key(start: i64, seq: u32) -> String {
         format!("{PFX}{start}-{seq:06}.jsonl.zst")
+    }
+
+    /// Codex R17 High: a pre-fix release re-drained over an unreadable
+    /// manifest and wrote a new valid one; the current manifest then matches
+    /// the rewritten object. An older manifest version that claimed the same
+    /// key with another ETag (or a key the current one lost) is a finding;
+    /// reconcile history (older claims kept, objects added) is not.
+    #[test]
+    fn older_manifest_versions_with_lost_claims_are_findings() {
+        let w = Window {
+            start_ms: 0,
+            end_ms: 3_600_000,
+        };
+        let k0 = key(0, 0);
+        let k1 = key(0, 1);
+        let current = manifest(w, &[(k0.clone(), "e2")]);
+        let m1 = manifest(w, &[(k0.clone(), "e1"), (k1.clone(), "f1")]);
+        let got = history_conflicts("mk", &current, &[("v1".into(), m1)]);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got[0].contains("version v1") && got[0].contains("e1"),
+            "{got:?}"
+        );
+        assert!(
+            got[1].contains(&k1) && got[1].contains("no longer claims"),
+            "{got:?}"
+        );
+
+        // Reconcile history: the older version is a subset of the current.
+        let reconciled = manifest(w, &[(k0.clone(), "e1"), (key(0, 2), "r1")]);
+        let older = manifest(w, &[(k0.clone(), "e1")]);
+        assert!(history_conflicts("mk", &reconciled, &[("v1".into(), older.clone())]).is_empty());
+        // Same bytes rewritten (manifest restored from a previous version).
+        assert!(history_conflicts("mk", &older, &[("v1".into(), older.clone())]).is_empty());
     }
 
     fn manifest(win: Window, objs: &[(String, &str)]) -> Manifest {
@@ -1401,6 +1549,7 @@ mod tests {
             groups: vec![g],
             unparsed_manifest_keys: Vec::new(),
             deleted_manifest_keys: Vec::new(),
+            manifest_history_conflicts: Vec::new(),
         })
         .join("\n");
         assert!(text.contains("OVERLAPPING MANIFEST WINDOWS"), "{text}");
@@ -1426,6 +1575,7 @@ mod tests {
             groups: vec![g],
             unparsed_manifest_keys: Vec::new(),
             deleted_manifest_keys: Vec::new(),
+            manifest_history_conflicts: Vec::new(),
         })
         .join("\n");
         assert!(
@@ -1562,6 +1712,7 @@ mod tests {
                 groups: vec![g],
                 unparsed_manifest_keys: Vec::new(),
                 deleted_manifest_keys: Vec::new(),
+                manifest_history_conflicts: Vec::new(),
             })
             .join("\n");
             assert_eq!(
@@ -1591,6 +1742,7 @@ mod tests {
                 "s4logs/manifest/account=1/loggroup=%2Fg/window=x.json".into(),
             ],
             deleted_manifest_keys: Vec::new(),
+            manifest_history_conflicts: Vec::new(),
         };
         assert!(r.has_findings());
         let text = report_lines(&r).join("\n");

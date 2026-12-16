@@ -663,7 +663,7 @@ the groups you actually drain):
 
 `s4logs audit-archive [--log-group G] [--output json]` is a
 read-only check (S3 `ListObjectsV2`, `GetObject` on every manifest,
-`GetBucketVersioning`, `ListObjectVersions`; no CloudWatch, no writes) for
+`GetBucketVersioning`, `ListObjectVersions`, `GetObjectVersion` on older manifest versions; no CloudWatch, no writes) for
 archives damaged by a re-drain on another `--window` before 1.4.0. Recovery:
 [`docs/archive-overwrite-recovery.md`](docs/archive-overwrite-recovery.md).
 

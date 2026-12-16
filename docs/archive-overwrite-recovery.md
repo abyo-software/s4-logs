@@ -29,7 +29,12 @@ whose contents are malformed, inconsistent or recorded no ETag is a finding
 clean. On a versioned bucket, a manifest with a delete marker anywhere in its
 version history is also a finding, also when it was written again after
 the delete (a re-drain after a deleted manifest validates against the
-rewritten objects; only the earlier version shows what was lost). A clean result cannot rule out an overwrite hidden
+rewritten objects; only the earlier version shows what was lost). It also compares every older version of each current manifest with the
+current one: a data key an older version claimed that the current one no
+longer claims, or claims with another ETag, is a finding (the window was
+archived again over earlier data, for example by a release before 1.4.0
+re-draining over an unreadable manifest). This reads older manifest
+versions, so it also needs `s3:GetObjectVersion`. A clean result cannot rule out an overwrite hidden
 by a manifest that left no trace: one deleted while the bucket was not
 versioned, or whose versions and delete markers were removed for good
 (lifecycle rules, `--version-id` deletes). For each affected group it reports:

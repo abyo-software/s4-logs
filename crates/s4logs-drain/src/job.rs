@@ -168,7 +168,8 @@ impl std::fmt::Display for UnreadableManifestRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "refused: {} window(s) of {} have a manifest that cannot be read, and data              objects of those windows already exist: ",
+            "refused: {} window(s) of {} have a manifest that cannot be read, and data \
+                 objects of those windows already exist: ",
             self.windows.len(),
             self.log_group
         )?;
@@ -201,7 +202,13 @@ impl std::fmt::Display for UnreadableManifestRefusal {
             )?;
         }
         f.write_str(
-            ". Nothing was written: re-draining would rewrite those objects with what              CloudWatch still holds, which after retention can be less than the archive.              Check the archive with s4logs audit-archive; restore the manifest from a              previous object version if the bucket is versioned, or move the unreadable              manifest and the window's data objects aside yourself once you have verified              CloudWatch still holds the whole window; to archive the range again from              scratch, drain under a new --prefix",
+            ". Nothing was written: re-draining would rewrite those objects with what \
+                 CloudWatch still holds, which after retention can be less than the archive. \
+                 Check the archive with s4logs audit-archive; restore the manifest from a \
+                 previous object version if the bucket is versioned, or move the unreadable \
+                 manifest and the window's data objects aside yourself once you have verified \
+                 CloudWatch still holds the whole window; to archive the range again from \
+                 scratch, drain under a new --prefix",
         )
     }
 }
@@ -1496,6 +1503,7 @@ mod tests {
         assert!(msg.contains("Nothing was written"), "{msg}");
         assert!(msg.contains("new --prefix"), "{msg}");
         assert!(msg.contains("audit-archive"), "{msg}");
+        assert!(!msg.contains("  "), "no stray runs of spaces: {msg}");
         let rendered = handle.render();
         assert!(
             rendered.contains(r#"s4logs_drain_refused_total{reason="unreadable_manifest"} 1"#),
