@@ -2283,6 +2283,73 @@ mod tests {
         assert!(!not_covered(&g), "{:?}", g.repair_blockers);
     }
 
+    /// Codex F1 R1 Low: coverage assembled from several kept windows that
+    /// each overlap only part of the damaged range, one of them a day-end
+    /// remainder: 7h grid `[14h,21h)` + `[21h,24h)` cover an off-grid
+    /// `[20h,22h)` window. An unreadable kept manifest still blocks.
+    #[test]
+    fn partial_overlaps_and_a_day_end_remainder_cover_the_range() {
+        let a = w(D + 14 * H, D + 21 * H);
+        let b = w(D + 21 * H, D + DAY);
+        let off = w(D + 20 * H, D + 22 * H);
+        let ms = vec![
+            (a, Some(manifest(a, &[(key(D + 14 * H, 0), "a")]))),
+            (b, Some(manifest(b, &[(key(D + 21 * H, 0), "b")]))),
+            (off, Some(manifest(off, &[(key(D + 20 * H, 0), "o")]))),
+        ];
+        // The off-grid object was overwritten (e.g. by a later re-drain).
+        let objects = BTreeMap::from([
+            (key(D + 14 * H, 0), obj("a")),
+            (key(D + 21 * H, 0), obj("b")),
+            (key(D + 20 * H, 0), obj("x")),
+        ]);
+        let versions = BTreeMap::from([
+            (key(D + 14 * H, 0), vec![ver("a1", "a", true)]),
+            (key(D + 21 * H, 0), vec![ver("b1", "b", true)]),
+            (
+                key(D + 20 * H, 0),
+                vec![ver("o2", "x", true), ver("o1", "o", false)],
+            ),
+        ]);
+        let g = blockers_of(&ms, &objects, Some(&versions), 7 * H);
+        assert_eq!(
+            g.manifest_inventory
+                .iter()
+                .map(|m| m.on_kept_grid)
+                .collect::<Vec<_>>(),
+            vec![Some(true), Some(true), Some(false)]
+        );
+        assert!(g.manifest_inventory[2].objects[0].needs_restore);
+        assert!(g.repair_blockers.is_empty(), "{:?}", g.repair_blockers);
+
+        // Without the remainder window the range is not covered.
+        let g = blockers_of(
+            &[ms[0].clone(), ms[2].clone()],
+            &objects,
+            Some(&versions),
+            7 * H,
+        );
+        assert!(not_covered(&g), "{:?}", g.repair_blockers);
+
+        // The remainder's manifest is unreadable: its window still counts
+        // for coverage, but the unreadable manifest blocks on its own.
+        let unreadable = vec![ms[0].clone(), (b, None), ms[2].clone()];
+        let g = analyze_group(GroupInputs {
+            account: "1",
+            log_group: "/g",
+            manifests: &unreadable,
+            unreadable_manifests: vec!["b (bad json)".into()],
+            objects: &objects,
+            versions: Some(&versions),
+            keep_window_ms: Some(7 * H),
+            versioning_enabled: true,
+        });
+        assert_eq!(
+            g.repair_blockers,
+            vec!["1 unreadable or mismatched manifest(s)"]
+        );
+    }
+
     /// The other blockers stay in the repaired state: versioning not
     /// Enabled, an unreadable manifest, no version holding a recorded ETag.
     #[test]

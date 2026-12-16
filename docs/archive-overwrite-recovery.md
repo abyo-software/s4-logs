@@ -126,8 +126,10 @@ bytes.
    `index/…/<name>.jsonl.zst.s4index` and `….s4lts`. They describe the
    newer bytes. `grep` and `restore` fall back to reading the whole object,
    with a warning.
-3. Run `audit-archive --keep-window <kept>` again. Every kept-grid claim
-   must now be `current`, and `repair_blockers` stays `[]`. The other
+3. Run `audit-archive --keep-window <kept>` again. `repair_blockers`
+   stays `[]`, and every kept-grid claim must now be `current` (with
+   SSE-KMS or SSE-C, see the exception below: check length and CRC32C
+   instead). The other
    grid's claims on the restored keys now show `OVERWRITTEN` (they hold the
    kept grid's bytes again); that is expected, and the exit code stays 4
    while the other grid's manifests remain (see below).
