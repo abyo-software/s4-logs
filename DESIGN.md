@@ -214,6 +214,15 @@ action = "cloudwatch"
 - drain は既存 manifest と重なるが一致しない window (別 grid) を書く前に拒否
   する。base object 名が `{window_start}-{seq}` で window 終端を含まず、
   別 grid の再 drain が既存 object を上書きしていたため (2026-12)。
+- 正確な key に manifest があるのに読めない (decode 失敗 / 空 / 未対応 version /
+  他 window の manifest) window は、その window 名の data object
+  (`dt=…/{window_start}-*`) が 1 つでもあれば drain / reconcile / follow とも
+  書く前に拒否する (exit 3、`s4logs_drain_refused_total{reason="unreadable_manifest"}`)。
+  retention 後の CloudWatch はアーカイブより少ないので、再 drain は良い object
+  を少ないデータで上書きしうる。上書きを許すフラグは置かない。data object が
+  無い場合だけ従来どおり再 drain する (上書きされうる object が無い)。判定は
+  run 全体で書き込み前に行う。manifest 読み出しや LIST の失敗はエラー (exit 1)
+  で、「object 無し」とは見なさない (2026-12)。
 
 ### 11.4 drain マルチ loggroup
 

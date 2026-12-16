@@ -72,7 +72,9 @@ use s4logs_core::store::{ObjectStore, StoreError};
 use thiserror::Error;
 
 use crate::cw::CwSource;
-use crate::job::{DrainError, DrainJob, DrainOptions, ObjectNaming, WindowWriter, now_ms};
+use crate::job::{
+    DrainError, DrainJob, DrainOptions, ManifestState, ObjectNaming, WindowWriter, now_ms,
+};
 use crate::manifest::{Manifest, ManifestObject, ManifestStore};
 use crate::progress::ProgressEvent;
 use crate::shard::event_pages;
@@ -237,6 +239,15 @@ impl ReconcileError {
             _ => None,
         }
     }
+
+    /// The refusal of any kind, if this error is one (see
+    /// [`crate::job::Refusal`]).
+    pub fn refusal(&self) -> Option<&crate::job::Refusal> {
+        match self {
+            ReconcileError::Drain(d) => d.refusal(),
+            _ => None,
+        }
+    }
 }
 
 /// What happened to one window during a reconcile run.
@@ -324,6 +335,9 @@ impl ReconcileJob {
         // Missing windows are drained through `process_window`: the same
         // cross-grid overwrite guard as `DrainJob::run` applies.
         self.drain.refuse_overlapping_grid(&wins).await?;
+        // Unreadable manifests over existing data objects are refused for
+        // the whole run before any write, as in `DrainJob::run`.
+        self.drain.refuse_unreadable_manifests(&wins).await?;
         let shards = self.drain.compute_shards().await?;
         let mut report = ReconcileReport {
             log_group: opts.log_group.clone(),
@@ -382,14 +396,11 @@ impl ReconcileJob {
             w.start_ms,
             w.end_ms,
         );
-        let existing = self
-            .drain
-            .manifests
-            .get(&mkey)
-            .await
-            .map_err(DrainError::from)?;
-        let Some(bytes) = existing else {
-            // Superset mode: never-drained windows get a normal drain.
+        let ManifestState::Covered(bytes) = self.drain.manifest_state(w).await? else {
+            // Superset mode: never-drained windows get a normal drain. So do
+            // windows whose manifest is unusable — but only when they have no
+            // data object yet; otherwise `process_window` refuses them
+            // (typed, exit 3) instead of overwriting archived data.
             let out = self.drain.process_window(w, shards).await?;
             return Ok(WindowReconcileOutcome {
                 window: w,
@@ -694,6 +705,63 @@ mod tests {
         start_ms: DAY0,
         end_ms: DAY0 + HOUR_MS,
     };
+
+    /// Item 1 (reconcile): an unreadable exact-key manifest over existing
+    /// data objects is refused (typed, nothing written) — reconcile must not
+    /// re-drain it either.
+    #[tokio::test]
+    async fn reconcile_refuses_unreadable_manifest_over_existing_objects() {
+        let fx = Fixture::new();
+        fx.drain(base_events(), opts()).await;
+        let mkey = manifest_key("s4logs", ACCT, GROUP, W0.start_ms, W0.end_ms);
+        fx.manifests
+            .put(&mkey, Bytes::from_static(b"{\"version\""))
+            .await
+            .unwrap();
+        let snap = |fx: &Fixture| -> Vec<(String, Bytes)> {
+            fx.sink
+                .keys()
+                .into_iter()
+                .map(|k| {
+                    let v = fx.sink.get(&k).unwrap();
+                    (k, v)
+                })
+                .collect()
+        };
+        let before = snap(&fx);
+        // CloudWatch now holds 1 of the 3 events.
+        let job = fx.reconcile_job(base_events()[..1].to_vec(), opts());
+        let err = job.run().await.unwrap_err();
+        assert!(
+            matches!(
+                err.refusal(),
+                Some(crate::job::Refusal::UnreadableManifest(_))
+            ),
+            "{err}"
+        );
+        assert!(err.overlap_refusal().is_none());
+        assert_eq!(before, snap(&fx), "nothing written");
+        assert_eq!(
+            &fx.manifests.get(&mkey).await.unwrap().unwrap()[..],
+            b"{\"version\""
+        );
+    }
+
+    /// Item 1 (reconcile): with no data object an unreadable manifest is
+    /// drained over, like a missing one.
+    #[tokio::test]
+    async fn reconcile_drains_unreadable_manifest_without_objects() {
+        let fx = Fixture::new();
+        let mkey = manifest_key("s4logs", ACCT, GROUP, W0.start_ms, W0.end_ms);
+        fx.manifests
+            .put(&mkey, Bytes::from_static(b"garbage"))
+            .await
+            .unwrap();
+        let report = fx.reconcile_job(base_events(), opts()).run().await.unwrap();
+        assert_eq!(report.windows_drained, 1);
+        assert_eq!(report.appended, 3);
+        assert_eq!(fx.manifest(W0).await.record_count, 3);
+    }
 
     #[tokio::test]
     async fn reconcile_on_a_different_window_grid_is_refused() {

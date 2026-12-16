@@ -68,7 +68,7 @@ use s4logs_core::sink::ChunkSink;
 
 use crate::cw::CwSource;
 use crate::discover::{GroupSelector, discover_log_groups};
-use crate::job::{DrainError, DrainJob, DrainOptions, OverlapRefusal};
+use crate::job::{DrainError, DrainJob, DrainOptions, Refusal};
 use crate::manifest::ManifestStore;
 use crate::reconcile::{ChunkReader, ReconcileJob};
 use crate::retention::RetentionRequest;
@@ -105,7 +105,7 @@ struct Refused {
     /// at once instead of waiting past the cap.
     refused_at_ms: i64,
     next_retry_ms: i64,
-    reason: OverlapRefusal,
+    reason: Refusal,
 }
 
 /// Everything `s4logs drain --follow` configures (DESIGN.md §15.2).
@@ -286,7 +286,7 @@ struct SweepOutcome {
     appended: u64,
     /// Groups whose sweep was refused for an overlapping `--window` grid
     /// (not counted in `groups_failed`; fed into the refusal back-off).
-    refused: Vec<(String, OverlapRefusal)>,
+    refused: Vec<(String, Refusal)>,
     /// Groups whose sweep succeeded (informational; refusals are sticky).
     succeeded: Vec<String>,
     /// Groups left out because their sweep refusal is still backing off.
@@ -514,7 +514,7 @@ impl FollowJob {
                 rep.groups_refused = refused.len() as u64;
                 for ((n, _), r) in &self.refused {
                     tracing::warn!(log_group = %n, reason = %r.reason,
-                        "follow: overlap refusal unresolved");
+                        "follow: refusal unresolved");
                 }
                 self.finish_tick(&rep);
                 return rep;
@@ -548,8 +548,9 @@ impl FollowJob {
                     attempts = r.attempts,
                     retry_in_ms = r.next_retry_ms - now,
                     reason = %r.reason,
-                    "follow: group drain still refused (overlapping --window grid); \
-                     backing off — fix --window or --prefix and restart"
+                    "follow: group drain still refused ({}); backing off — see the reason, \
+                     then restart follow",
+                    r.reason.short()
                 );
                 continue;
             }
@@ -593,7 +594,7 @@ impl FollowJob {
                     rep.objects_written += report.objects_written;
                     succeeded.push(entry);
                 }
-                Err(DrainError::OverlappingWindow(reason)) => {
+                Err(DrainError::Refused(reason)) => {
                     refused_this_tick.insert((name.clone(), RefusalSource::Drain));
                     // HWM not advanced. Not retried every tick: the refusal
                     // persists until the operator changes the configuration.
@@ -606,7 +607,7 @@ impl FollowJob {
                         from_ms = from,
                         to_ms = to,
                         "follow: group drain {reason}; nothing was written. Restart follow \
-                         with that --window, or with a new --prefix"
+                         once the cause is fixed (see the reason), or with a new --prefix"
                     );
                 }
                 Err(err) => {
@@ -698,8 +699,8 @@ impl FollowJob {
                                 attempts = r.attempts,
                                 retry_in_ms = r.next_retry_ms - now,
                                 reason = %r.reason,
-                                "follow: reconcile sweep still refused (overlapping --window \
-                                 grid); backing off"
+                                "follow: reconcile sweep still refused ({}); backing off",
+                                r.reason.short()
                             );
                         }
                         _ => sweep_groups.push((n.clone(), info.clone())),
@@ -737,8 +738,9 @@ impl FollowJob {
                     source = ?src,
                     attempts = r.attempts,
                     reason = %r.reason,
-                    "follow: overlap refusal unresolved (overlapping --window grid); it is \
-                     cleared only by restarting follow after the archive is repaired"
+                    "follow: refusal unresolved ({}); it is cleared only by restarting \
+                     follow after the archive is repaired",
+                    r.reason.short()
                 );
             }
         }
@@ -811,8 +813,8 @@ impl FollowJob {
                         );
                     }
                 }
-                Err(err) if err.overlap_refusal().is_some() => {
-                    if let Some(r) = err.overlap_refusal() {
+                Err(err) if err.refusal().is_some() => {
+                    if let Some(r) = err.refusal() {
                         sweep.refused.push((name.clone(), r.clone()));
                     }
                 }
@@ -852,7 +854,7 @@ impl FollowJob {
         &mut self,
         name: &str,
         source: RefusalSource,
-        reason: OverlapRefusal,
+        reason: Refusal,
         now: i64,
     ) -> (u32, i64) {
         let key = (name.to_owned(), source);
@@ -1581,6 +1583,87 @@ mod tests {
         );
     }
 
+    /// Item 1 (follow): an unreadable manifest over existing data objects is
+    /// refused like an overlap: no write, tick not ok, back-off, counted
+    /// under `reason="unreadable_manifest"`, and retention is not applied.
+    #[test]
+    fn unreadable_manifest_over_objects_is_refused_and_blocks_retention() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let mut inner = MockCw::default();
+                inner.events.push(event(DAY0 + 10 * 60_000, "e"));
+                let fx = Fx::new(DAY0 + 2 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+                let mkey = manifest_key("s4logs", ACCT, "/g/a", DAY0, DAY0 + HOUR_MS);
+                fx.manifests
+                    .put(&mkey, bytes::Bytes::from_static(b"{"))
+                    .await
+                    .unwrap();
+                let data_key = format!(
+                    "{}dt={}/{DAY0}-000000.jsonl.zst",
+                    s4logs_core::layout::data_group_prefix("s4logs", ACCT, "/g/a"),
+                    s4logs_core::layout::date_from_ts_ms(DAY0)
+                );
+                fx.sink
+                    .insert(data_key.clone(), bytes::Bytes::from_static(b"archived"));
+                let mut o = follow_opts(exact("/g/a"));
+                o.retention_days = Some(7);
+                o.apply_retention = true;
+                let mut job = fx.job(o);
+                let rep = job.tick().await;
+                assert!(!rep.ok());
+                assert_eq!(rep.groups_refused, 1);
+                assert_eq!(rep.groups_failed, 0);
+                assert!(!job.status().is_ready());
+                assert!(!job.hwm.contains_key("/g/a"), "HWM not advanced");
+                assert_eq!(fx.sink.keys(), vec![data_key.clone()], "nothing written");
+                assert_eq!(
+                    &fx.sink.get(&data_key).unwrap()[..],
+                    b"archived",
+                    "not overwritten"
+                );
+                assert_eq!(&fx.manifests.get(&mkey).await.unwrap().unwrap()[..], b"{");
+                assert!(fx.cw.inner.retention_calls.lock().unwrap().is_empty());
+                assert_eq!(fx.filter_calls(), 0, "no event read for the refused group");
+            });
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"s4logs_drain_refused_total{reason="unreadable_manifest"} 1"#),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("s4logs_follow_groups_refused 1"),
+            "{rendered}"
+        );
+    }
+
+    /// Item 1 (follow): with no data object the unreadable manifest is
+    /// drained over, as before.
+    #[tokio::test]
+    async fn unreadable_manifest_without_objects_is_drained_by_follow() {
+        let mut inner = MockCw::default();
+        inner.events.push(event(DAY0 + 10 * 60_000, "e"));
+        let fx = Fx::new(DAY0 + 2 * HOUR_MS, inner, vec![group("/g/a", DAY0)]);
+        let mkey = manifest_key("s4logs", ACCT, "/g/a", DAY0, DAY0 + HOUR_MS);
+        fx.manifests
+            .put(&mkey, bytes::Bytes::from_static(b"{"))
+            .await
+            .unwrap();
+        let mut job = fx.job(follow_opts(exact("/g/a")));
+        let rep = job.tick().await;
+        assert!(rep.ok());
+        assert_eq!(rep.records, 1);
+        let m =
+            Manifest::from_json_bytes(&fx.manifests.get(&mkey).await.unwrap().unwrap()).unwrap();
+        assert_eq!(m.record_count, 1);
+    }
+
     #[tokio::test]
     async fn sweep_refusal_counts_as_refused_and_unselected_groups_are_pruned() {
         // Codex R1 Medium: a reconcile sweep refused for an overlapping grid
@@ -1709,7 +1792,7 @@ mod tests {
                 attempts: 1,
                 refused_at_ms: DAY0 + 2 * HOUR_MS,
                 next_retry_ms: DAY0 + 100 * HOUR_MS,
-                reason: OverlapRefusal {
+                reason: Refusal::OverlappingWindow(crate::job::OverlapRefusal {
                     log_group: "/g/a".into(),
                     window: crate::window::Window {
                         start_ms: DAY0,
@@ -1717,7 +1800,7 @@ mod tests {
                     },
                     refused_windows: 1,
                     conflicts: Vec::new(),
-                },
+                }),
             },
         );
         let calls_before = fx.cw.inner.retention_calls.lock().unwrap().len();

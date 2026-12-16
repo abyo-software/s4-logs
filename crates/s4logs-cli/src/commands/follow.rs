@@ -182,7 +182,7 @@ fn summary_lines(s: &FollowSummary) -> Vec<String> {
     if s.group_drains_refused > 0 {
         lines.push(format!(
             "  refused      : {} group-tick(s) refused or backed off (overlapping --window \
-             grid; nothing written) — see logs",
+             grid or unreadable manifest; nothing written) — see logs",
             s.group_drains_refused
         ));
     }

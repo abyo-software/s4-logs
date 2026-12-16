@@ -204,8 +204,10 @@ that arrived after the drain (same event-identity dedup as
 `--reconcile`). The sweep is time-based and stateless, so restarts never
 lose repair coverage; a restart's first tick re-checks manifests from
 group creation — cheap when the archive is complete (manifest reads
-only), and any window found *without* a valid manifest is re-drained
-through CloudWatch, which is exactly the recovery you want.
+only), and any window found *without* a manifest is re-drained
+through CloudWatch, which is exactly the recovery you want. A window whose
+manifest exists but cannot be read is re-drained only if it has no data
+object yet; otherwise it is refused (see exit code 3).
 SIGTERM aborts even a mid-window tick safely — manifests are written only
 on window completion, so an interrupted window is simply re-drained.
 
@@ -652,7 +654,7 @@ the groups you actually drain):
 | 0 | success (`audit-archive`: archive clean) |
 | 1 | runtime error; for multi-group `drain`, at least one group failed |
 | 2 | usage error |
-| 3 | `drain` / `drain --reconcile` refused before writing: a window overlaps already-drained windows of another `--window` (data objects are named by window start only: where windows share a start the drain would overwrite archived data; other overlaps would archive the same time twice). The output lists the conflicting manifest windows; re-run with that `--window`, or use a new `--prefix`. `drain --follow` does not exit on a refusal: it backs the group off and keeps reporting it (see Observability) |
+| 3 | `drain` / `drain --reconcile` refused before writing: a window overlaps already-drained windows of another `--window` (data objects are named by window start only: where windows share a start the drain would overwrite archived data; other overlaps would archive the same time twice). The output lists the conflicting manifest windows; re-run with that `--window`, or use a new `--prefix`. Also refused: a window whose manifest exists at its exact key but cannot be read (decode error, empty object, unsupported version, or another window's manifest) while data objects named for that window already exist, because a re-drain would rewrite them with what CloudWatch still holds, which after retention can be less. The output names the windows, the manifest problem and the data objects; repair the manifest (for example from its previous object version), or archive again under a new `--prefix`. No flag overwrites. With no data object for the window, it is drained as before. A failed manifest read or listing is exit 1, not 3. `drain --follow` does not exit on a refusal: it backs the group off and keeps reporting it (see Observability) |
 | 4 | `audit-archive` found something: overlapping manifest windows; overwritten or missing data objects; claims it cannot verify (no recorded ETag); unreadable, inconsistent or mismatched manifests; keys under the manifest prefix that are not canonical manifest keys; or (versioned buckets) deleted manifests |
 
 `s4logs audit-archive [--log-group G] [--output json]` is a
@@ -675,8 +677,8 @@ WAL family (`s4logs_wal_appends_total`, `s4logs_wal_replayed_events_total`,
 exports `s4logs_follow_ticks_total{result=}`,
 `s4logs_follow_reconcile_sweeps_total{result=}`,
 `s4logs_follow_last_success_unix`,
-`s4logs_drain_refused_total{reason="overlapping_window"}` (one per refused
-drain or reconcile attempt) and `s4logs_follow_groups_refused` (groups
+`s4logs_drain_refused_total{reason="overlapping_window"|"unreadable_manifest"}`
+(one per refused drain or reconcile attempt) and `s4logs_follow_groups_refused` (groups
 currently refused; while it is non-zero `/ready` is 503 and follow does not
 apply retention to the group. A refused drain is retried after 2, 4, 8 …
 intervals, at most 1 h apart unless `--interval` is longer, and the refusal

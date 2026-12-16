@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use s4logs_core::chunk::{ChunkConfig, ChunkError, ChunkWriter};
-use s4logs_core::layout::{ChunkLocation, date_from_ts_ms, manifest_group_prefix, manifest_key};
+use s4logs_core::layout::{
+    ChunkLocation, data_group_prefix, date_from_ts_ms, manifest_group_prefix, manifest_key,
+};
 use s4logs_core::record::LogRecord;
 use s4logs_core::sink::{ChunkSink, SinkError};
 use thiserror::Error;
@@ -46,27 +48,163 @@ pub enum DrainError {
     Window(#[from] WindowError),
     #[error("invalid drain options: {0}")]
     BadOptions(String),
-    /// The drain (or reconcile) was refused before any S3 write or event
-    /// read because a window overlaps an already-drained window of a
-    /// different extent (another `--window` grid). See [`OverlapRefusal`].
+    /// The drain (or reconcile) was refused before any S3 write, because
+    /// going on could overwrite archived data. See [`Refusal`]. The CLI maps
+    /// it to exit code 3.
     #[error("{0}")]
-    OverlappingWindow(Box<OverlapRefusal>),
+    Refused(Box<Refusal>),
 }
 
 impl DrainError {
+    /// The refusal, if this error is one (any [`Refusal`] kind).
+    pub fn refusal(&self) -> Option<&Refusal> {
+        match self {
+            DrainError::Refused(r) => Some(r),
+            _ => None,
+        }
+    }
+
     /// The overlap refusal, if this error is one.
     pub fn overlap_refusal(&self) -> Option<&OverlapRefusal> {
-        match self {
-            DrainError::OverlappingWindow(r) => Some(r),
+        match self.refusal() {
+            Some(Refusal::OverlappingWindow(r)) => Some(r),
             _ => None,
+        }
+    }
+
+    fn refused(r: Refusal) -> Self {
+        metrics::counter!(DRAIN_REFUSED_METRIC, "reason" => r.reason()).increment(1);
+        DrainError::Refused(Box::new(r))
+    }
+}
+
+/// Metric incremented on every refusal (drain, reconcile, follow):
+/// `s4logs_drain_refused_total{reason="overlapping_window"}` or
+/// `{reason="unreadable_manifest"}` ([`Refusal::reason`]). A no-op unless
+/// the host process installed a recorder (`drain --follow --metrics-addr`).
+pub const DRAIN_REFUSED_METRIC: &str = "s4logs_drain_refused_total";
+
+/// Why a drain or reconcile was refused before writing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// A requested window overlaps an already-drained window of another
+    /// extent (another `--window` grid).
+    OverlappingWindow(OverlapRefusal),
+    /// A requested window's manifest exists but cannot be used, and the
+    /// window already has data objects.
+    UnreadableManifest(UnreadableManifestRefusal),
+}
+
+impl Refusal {
+    /// The `reason` label of [`DRAIN_REFUSED_METRIC`].
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Refusal::OverlappingWindow(_) => "overlapping_window",
+            Refusal::UnreadableManifest(_) => "unreadable_manifest",
+        }
+    }
+
+    pub fn log_group(&self) -> &str {
+        match self {
+            Refusal::OverlappingWindow(r) => &r.log_group,
+            Refusal::UnreadableManifest(r) => &r.log_group,
+        }
+    }
+
+    /// One-line summary for logs and footers.
+    pub fn short(&self) -> &'static str {
+        match self {
+            Refusal::OverlappingWindow(_) => "overlapping --window grid",
+            Refusal::UnreadableManifest(_) => "unreadable manifest over existing data objects",
         }
     }
 }
 
-/// Metric incremented on every overlap refusal (drain, reconcile, follow):
-/// `s4logs_drain_refused_total{reason="overlapping_window"}`. A no-op unless
-/// the host process installed a recorder (`drain --follow --metrics-addr`).
-pub const DRAIN_REFUSED_METRIC: &str = "s4logs_drain_refused_total";
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::OverlappingWindow(r) => r.fmt(f),
+            Refusal::UnreadableManifest(r) => r.fmt(f),
+        }
+    }
+}
+
+/// One window refused by [`UnreadableManifestRefusal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableWindow {
+    pub window: Window,
+    /// The exact-key manifest that exists but cannot be used.
+    pub manifest_key: String,
+    /// Why it cannot be used (decode error, unsupported version, or a
+    /// manifest of another account / log group / window).
+    pub problem: String,
+    /// Data objects already stored under this window's name
+    /// (`dt=…/{window_start_ms}-*`), at least 1.
+    pub data_objects: usize,
+    /// The first of them, lexicographically.
+    pub first_data_key: String,
+}
+
+/// Why a drain was refused: the manifest at a requested window's exact key
+/// exists but cannot be decoded into this window's manifest, and data
+/// objects named for that window already exist.
+///
+/// Such a window cannot be skipped (an unreadable manifest proves nothing)
+/// and must not be re-drained: the re-drain would rewrite the same object
+/// names with what CloudWatch still holds, which after retention expired
+/// part of the source is less than the archive. Nothing is overwritten
+/// automatically and no flag allows it; the operator repairs the manifest
+/// (for example from a previous object version) or archives the range under
+/// a new `--prefix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableManifestRefusal {
+    pub log_group: String,
+    /// Every refused window, sorted by start; at least one.
+    pub windows: Vec<UnreadableWindow>,
+}
+
+impl std::fmt::Display for UnreadableManifestRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refused: {} window(s) of {} have a manifest that cannot be read, and data              objects of those windows already exist: ",
+            self.windows.len(),
+            self.log_group
+        )?;
+        for (i, u) in self
+            .windows
+            .iter()
+            .take(OVERLAP_CONFLICTS_SHOWN)
+            .enumerate()
+        {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(
+                f,
+                "[{}, {}) ({}; {} data object(s), e.g. {}; manifest {}: {})",
+                u.window.start_ms,
+                u.window.end_ms,
+                format_window_len(u.window.end_ms - u.window.start_ms),
+                u.data_objects,
+                u.first_data_key,
+                u.manifest_key,
+                u.problem
+            )?;
+        }
+        if self.windows.len() > OVERLAP_CONFLICTS_SHOWN {
+            write!(
+                f,
+                " and {} more",
+                self.windows.len() - OVERLAP_CONFLICTS_SHOWN
+            )?;
+        }
+        f.write_str(
+            ". Nothing was written: re-draining would rewrite those objects with what              CloudWatch still holds, which after retention can be less than the archive.              Check the archive with s4logs audit-archive; restore the manifest from a              previous object version if the bucket is versioned, or move the unreadable              manifest and the window's data objects aside yourself once you have verified              CloudWatch still holds the whole window; to archive the range again from              scratch, drain under a new --prefix",
+        )
+    }
+}
 
 /// Why a drain was refused: the first requested window that overlaps an
 /// existing manifest's window without matching it, and every existing
@@ -320,6 +458,21 @@ pub(crate) struct WindowOutcome {
     pub(crate) objects_written: u64,
 }
 
+/// What a window's exact-key manifest says ([`DrainJob::manifest_state`]).
+#[derive(Debug)]
+pub(crate) enum ManifestState {
+    /// No object at the key.
+    Absent,
+    /// A valid manifest of exactly this window (its bytes).
+    Covered(bytes::Bytes),
+    /// An object exists at the key but is not a valid manifest of this
+    /// window.
+    Unreadable {
+        manifest_key: String,
+        problem: String,
+    },
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -540,6 +693,7 @@ impl DrainJob {
         let (from, to) = self.resolve_range().await?;
         let wins = windows(from, to, self.opts.window_ms)?;
         self.refuse_overlapping_grid(&wins).await?;
+        let covered = self.refuse_unreadable_manifests(&wins).await?;
         let shards = self.compute_shards().await?;
         let mut report = DrainReport {
             log_group: self.opts.log_group.clone(),
@@ -557,13 +711,40 @@ impl DrainJob {
         );
         let mut stream = futures::stream::iter(
             wins.into_iter()
-                .map(|w| self.process_window(w, shards.as_deref())),
+                .zip(covered)
+                .map(|(w, covered)| self.run_window(w, covered, shards.as_deref())),
         )
         .buffer_unordered(self.opts.concurrency.max(1));
         while let Some(res) = stream.next().await {
             report.absorb(res?);
         }
         Ok(report)
+    }
+
+    /// `covered` was decided by the run-level check, like the single
+    /// GET-then-PUT of earlier versions.
+    async fn run_window(
+        &self,
+        w: Window,
+        covered: bool,
+        shards: Option<&[Vec<String>]>,
+    ) -> Result<WindowOutcome, DrainError> {
+        if covered {
+            Ok(self.skip_window(w))
+        } else {
+            self.drain_window(w, shards).await
+        }
+    }
+
+    fn skip_window(&self, w: Window) -> WindowOutcome {
+        tracing::debug!(log_group = %self.opts.log_group, window_start_ms = w.start_ms, "manifest exists; skipping window");
+        self.opts
+            .progress
+            .emit(|| ProgressEvent::WindowSkipped { window: w });
+        WindowOutcome {
+            skipped: true,
+            ..WindowOutcome::default()
+        }
     }
 
     /// Refuse, before any S3 write or event read (only the range resolution
@@ -619,46 +800,193 @@ impl DrainJob {
         };
         conflicts.sort_unstable();
         conflicts.dedup();
-        metrics::counter!(DRAIN_REFUSED_METRIC, "reason" => "overlapping_window").increment(1);
-        Err(DrainError::OverlappingWindow(Box::new(OverlapRefusal {
-            log_group: opts.log_group.clone(),
-            window,
-            refused_windows,
-            conflicts,
-        })))
+        Err(DrainError::refused(Refusal::OverlappingWindow(
+            OverlapRefusal {
+                log_group: opts.log_group.clone(),
+                window,
+                refused_windows,
+                conflicts,
+            },
+        )))
     }
 
-    /// Drain one window (manifest-skip, page → chunk → PUT → manifest).
+    fn manifest_key_for(&self, w: Window) -> String {
+        manifest_key(
+            self.sink.key_prefix(),
+            &self.opts.account,
+            &self.opts.log_group,
+            w.start_ms,
+            w.end_ms,
+        )
+    }
+
+    /// Read `w`'s exact-key manifest and classify it. A storage error is an
+    /// error (nothing is decided, nothing written); only a successful read
+    /// that does not decode into this window's manifest is `Unreadable`.
+    pub(crate) async fn manifest_state(&self, w: Window) -> Result<ManifestState, DrainError> {
+        let opts = &self.opts;
+        let mkey = self.manifest_key_for(w);
+        let Some(bytes) = self.manifests.get(&mkey).await? else {
+            return Ok(ManifestState::Absent);
+        };
+        if manifest_covers_window(&bytes, &opts.account, &opts.log_group, w.start_ms, w.end_ms) {
+            return Ok(ManifestState::Covered(bytes));
+        }
+        let problem = match Manifest::from_json_bytes(&bytes) {
+            Err(e) if bytes.is_empty() => format!("empty object ({e})"),
+            Err(e) => {
+                let detail = match &e {
+                    ManifestError::Decode(d) => format!("{e}: {d}"),
+                    _ => e.to_string(),
+                };
+                format!("{detail} ({} bytes)", bytes.len())
+            }
+            Ok(m) => format!(
+                "decodes, but is the manifest of account {:?} / log group {:?} / window                  [{}, {})",
+                m.account, m.log_group, m.window_start_ms, m.window_end_ms
+            ),
+        };
+        Ok(ManifestState::Unreadable {
+            manifest_key: mkey,
+            problem,
+        })
+    }
+
+    /// For a window whose manifest is unreadable: the refusal entry if data
+    /// objects named for the window already exist, `None` if there are none
+    /// (then nothing can be overwritten and the window is drained). A
+    /// listing error is an error: "no objects" is never assumed.
+    async fn unreadable_window(
+        &self,
+        w: Window,
+        manifest_key: String,
+        problem: String,
+    ) -> Result<Option<UnreadableWindow>, DrainError> {
+        let opts = &self.opts;
+        // Every data object of a window (base and reconcile names) is
+        // `{window_start_ms}-…` in the window start's dt= partition.
+        let prefix = format!(
+            "{}dt={}/{}-",
+            data_group_prefix(self.sink.key_prefix(), &opts.account, &opts.log_group),
+            date_from_ts_ms(w.start_ms),
+            w.start_ms
+        );
+        let mut keys = self.sink.list_keys(&prefix).await?;
+        if keys.is_empty() {
+            tracing::warn!(
+                log_group = %opts.log_group,
+                window_start_ms = w.start_ms,
+                window_end_ms = w.end_ms,
+                manifest_key = %manifest_key,
+                problem = %problem,
+                "manifest unreadable but the window has no data objects; draining it again"
+            );
+            return Ok(None);
+        }
+        keys.sort_unstable();
+        Ok(Some(UnreadableWindow {
+            window: w,
+            manifest_key,
+            problem,
+            data_objects: keys.len(),
+            first_data_key: keys.swap_remove(0),
+        }))
+    }
+
+    /// Refusal check for unreadable manifests over existing data objects,
+    /// before any write. Returns, per window in input order, whether it is
+    /// already covered by a valid manifest (skip) or must be drained.
+    pub(crate) async fn refuse_unreadable_manifests(
+        &self,
+        wins: &[Window],
+    ) -> Result<Vec<bool>, DrainError> {
+        let mut checks = futures::stream::iter(
+            wins.iter()
+                .copied()
+                .enumerate()
+                .map(|(i, w)| self.check_window(i, w)),
+        )
+        .buffer_unordered(self.opts.concurrency.max(1));
+        let mut covered = vec![false; wins.len()];
+        let mut refused = Vec::new();
+        while let Some(res) = checks.next().await {
+            let (i, c, r) = res?;
+            covered[i] = c;
+            refused.extend(r);
+        }
+        if refused.is_empty() {
+            return Ok(covered);
+        }
+        refused.sort_unstable_by_key(|u| u.window);
+        Err(self.unreadable_refusal(refused))
+    }
+
+    /// `(index, covered, refusal entry)` for one window of
+    /// [`Self::refuse_unreadable_manifests`].
+    async fn check_window(
+        &self,
+        i: usize,
+        w: Window,
+    ) -> Result<(usize, bool, Option<UnreadableWindow>), DrainError> {
+        let refused = match self.manifest_state(w).await? {
+            ManifestState::Covered(_) => return Ok((i, true, None)),
+            ManifestState::Absent => None,
+            ManifestState::Unreadable {
+                manifest_key,
+                problem,
+            } => self.unreadable_window(w, manifest_key, problem).await?,
+        };
+        Ok((i, false, refused))
+    }
+
+    fn unreadable_refusal(&self, windows: Vec<UnreadableWindow>) -> DrainError {
+        let r = UnreadableManifestRefusal {
+            log_group: self.opts.log_group.clone(),
+            windows,
+        };
+        tracing::error!(log_group = %self.opts.log_group, "{r}");
+        DrainError::refused(Refusal::UnreadableManifest(r))
+    }
+
+    /// Drain one window with its own manifest check (manifest-skip, refusal,
+    /// page → chunk → PUT → manifest).
     /// `shards` comes from [`Self::compute_shards`]; `None` = unsharded.
     pub(crate) async fn process_window(
         &self,
         w: Window,
         shards: Option<&[Vec<String>]>,
     ) -> Result<WindowOutcome, DrainError> {
-        let opts = &self.opts;
-        let mkey = manifest_key(
-            self.sink.key_prefix(),
-            &opts.account,
-            &opts.log_group,
-            w.start_ms,
-            w.end_ms,
-        );
-        // Skip only on a manifest that actually decodes into a matching,
-        // version-checked record for this window — a corrupt/partial object
-        // at the key must NOT mask an unarchived window (it would be skipped
-        // forever and could later satisfy the retention gate). A bad manifest
-        // is re-drained, overwriting it deterministically.
-        if let Some(bytes) = self.manifests.get(&mkey).await?
-            && manifest_covers_window(&bytes, &opts.account, &opts.log_group, w.start_ms, w.end_ms)
-        {
-            tracing::debug!(log_group = %opts.log_group, window_start_ms = w.start_ms, "manifest exists; skipping window");
-            opts.progress
-                .emit(|| ProgressEvent::WindowSkipped { window: w });
-            return Ok(WindowOutcome {
-                skipped: true,
-                ..WindowOutcome::default()
-            });
+        // Used by reconcile for windows it found without a manifest; it
+        // re-reads the manifest itself. Skip only on a manifest that decodes into a
+        // matching, version-checked record for this window — a corrupt or
+        // partial object at the key must NOT mask an unarchived window (it
+        // would be skipped forever and could later satisfy the retention
+        // gate). An unusable manifest is re-drained only when the window has
+        // no data object yet; otherwise the window is refused.
+        match self.manifest_state(w).await? {
+            ManifestState::Covered(_) => return Ok(self.skip_window(w)),
+            ManifestState::Absent => {}
+            ManifestState::Unreadable {
+                manifest_key,
+                problem,
+            } => {
+                if let Some(u) = self.unreadable_window(w, manifest_key, problem).await? {
+                    return Err(self.unreadable_refusal(vec![u]));
+                }
+            }
         }
+        self.drain_window(w, shards).await
+    }
+
+    /// Page → chunk → PUT → manifest for one window the caller already
+    /// decided to drain (no manifest check).
+    async fn drain_window(
+        &self,
+        w: Window,
+        shards: Option<&[Vec<String>]>,
+    ) -> Result<WindowOutcome, DrainError> {
+        let opts = &self.opts;
+        let mkey = self.manifest_key_for(w);
         opts.progress
             .emit(|| ProgressEvent::WindowStarted { window: w });
 
@@ -1073,6 +1401,289 @@ mod tests {
         assert!(
             rendered.contains(r#"s4logs_drain_refused_total{reason="overlapping_window"} 2"#),
             "{rendered}"
+        );
+    }
+
+    /// Every stored key with its bytes — "nothing written" means equal
+    /// snapshots before and after.
+    fn snapshot(sink: &MemorySink) -> Vec<(String, Bytes)> {
+        sink.keys()
+            .into_iter()
+            .map(|k| {
+                let v = sink.get(&k).unwrap();
+                (k, v)
+            })
+            .collect()
+    }
+
+    fn hour_events(n: i64) -> MockCw {
+        let mut cw = MockCw::default();
+        for i in 0..n {
+            cw.events.push(crate::testutil::event(
+                DAY0 + i * 60_000,
+                &format!("ev {i}"),
+            ));
+        }
+        cw
+    }
+
+    /// Item 1 (a): the exact-key manifest exists but does not decode, and
+    /// the window already has data objects. After retention expired part of
+    /// the source, a re-drain would overwrite those objects with less data,
+    /// so the drain is refused before any write, typed, counted under the
+    /// same metric as the overlap refusal.
+    #[test]
+    fn corrupt_manifest_with_existing_objects_is_refused_without_writing() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mkey = manifest_key("s4logs", ACCT, GROUP, DAY0, DAY0 + HOUR_MS);
+        let (err, before, after, m_after) = metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let (job, sink, manifests) = job(hour_events(24), opts(DAY0, DAY0 + HOUR_MS));
+                job.run().await.unwrap();
+                manifests
+                    .put(&mkey, Bytes::from_static(b"{\"version\":1,\"acc"))
+                    .await
+                    .unwrap();
+                let before = snapshot(&sink);
+                // CloudWatch now has only 2 of the 24 events (retention).
+                let again = DrainJob::new(
+                    Arc::new(hour_events(2)),
+                    sink.clone(),
+                    manifests.clone(),
+                    opts(DAY0, DAY0 + HOUR_MS),
+                );
+                let err = again.run().await.unwrap_err();
+                let m_after = manifests.get(&mkey).await.unwrap().unwrap();
+                (err, before, snapshot(&sink), m_after)
+            })
+        });
+        assert_eq!(
+            before, after,
+            "no data object may be written or overwritten"
+        );
+        assert_eq!(
+            &m_after[..],
+            b"{\"version\":1,\"acc",
+            "the unreadable manifest is left as evidence"
+        );
+        let r = match err.refusal() {
+            Some(Refusal::UnreadableManifest(r)) => r,
+            other => panic!("expected an unreadable-manifest refusal, got {other:?} / {err}"),
+        };
+        assert_eq!(r.log_group, GROUP);
+        assert_eq!(r.windows.len(), 1);
+        let uw = &r.windows[0];
+        assert_eq!(
+            uw.window,
+            Window {
+                start_ms: DAY0,
+                end_ms: DAY0 + HOUR_MS
+            }
+        );
+        assert_eq!(uw.manifest_key, mkey);
+        assert_eq!(uw.data_objects, 1);
+        assert!(
+            uw.first_data_key
+                .contains(&format!("/{DAY0}-000000.jsonl.zst"))
+        );
+        assert!(err.overlap_refusal().is_none());
+        let msg = err.to_string();
+        assert!(msg.contains("Nothing was written"), "{msg}");
+        assert!(msg.contains("new --prefix"), "{msg}");
+        assert!(msg.contains("audit-archive"), "{msg}");
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(r#"s4logs_drain_refused_total{reason="unreadable_manifest"} 1"#),
+            "{rendered}"
+        );
+    }
+
+    /// Item 1 (b): no manifest and no data object → an ordinary drain.
+    #[tokio::test]
+    async fn missing_manifest_without_objects_drains() {
+        let (job, sink, manifests) = job(hour_events(3), opts(DAY0, DAY0 + HOUR_MS));
+        let report = job.run().await.unwrap();
+        assert_eq!(report.windows_processed, 1);
+        assert_eq!(report.records, 3);
+        assert_eq!(sink.keys().len(), 3);
+        let mkey = manifest_key("s4logs", ACCT, GROUP, DAY0, DAY0 + HOUR_MS);
+        assert!(manifest_covers_window(
+            &manifests.get(&mkey).await.unwrap().unwrap(),
+            ACCT,
+            GROUP,
+            DAY0,
+            DAY0 + HOUR_MS
+        ));
+    }
+
+    /// Item 1 (c): the manifest does not decode but the window has no data
+    /// object, so there is nothing a drain could overwrite: drain as before
+    /// and replace the unreadable manifest.
+    #[tokio::test]
+    async fn corrupt_manifest_without_objects_drains() {
+        let (job, sink, manifests) = job(hour_events(3), opts(DAY0, DAY0 + HOUR_MS));
+        let mkey = manifest_key("s4logs", ACCT, GROUP, DAY0, DAY0 + HOUR_MS);
+        manifests
+            .put(&mkey, Bytes::from_static(b"not json"))
+            .await
+            .unwrap();
+        // Objects of the neighbouring window (same day partition) and of
+        // another group do not count as this window's objects.
+        sink.insert(
+            format!(
+                "{}dt={}/{}-000000.jsonl.zst",
+                s4logs_core::layout::data_group_prefix("s4logs", ACCT, GROUP),
+                date_from_ts_ms(DAY0),
+                DAY0 + HOUR_MS
+            ),
+            Bytes::from_static(b"x"),
+        );
+        sink.insert(
+            format!(
+                "{}dt={}/{}-000000.jsonl.zst",
+                s4logs_core::layout::data_group_prefix("s4logs", ACCT, "/other"),
+                date_from_ts_ms(DAY0),
+                DAY0
+            ),
+            Bytes::from_static(b"x"),
+        );
+        let report = job.run().await.unwrap();
+        assert_eq!(report.windows_processed, 1);
+        assert_eq!(report.records, 3);
+        assert!(manifest_covers_window(
+            &manifests.get(&mkey).await.unwrap().unwrap(),
+            ACCT,
+            GROUP,
+            DAY0,
+            DAY0 + HOUR_MS
+        ));
+    }
+
+    /// A manifest that decodes but is not this window's (other group, empty
+    /// body, unsupported version) is as unusable as a corrupt one.
+    #[tokio::test]
+    async fn mismatched_or_empty_manifest_with_objects_is_refused() {
+        let other_group = Manifest {
+            log_group: "/other".into(),
+            ..Manifest::from_json_bytes(&valid_manifest(DAY0, DAY0 + HOUR_MS)).unwrap()
+        }
+        .to_json_bytes()
+        .unwrap();
+        let future = {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&valid_manifest(DAY0, DAY0 + HOUR_MS)).unwrap();
+            v["version"] = serde_json::json!(MANIFEST_VERSION + 1);
+            Bytes::from(serde_json::to_vec(&v).unwrap())
+        };
+        for bad in [other_group, Bytes::new(), future] {
+            let (job, sink, manifests) = job(hour_events(5), opts(DAY0, DAY0 + HOUR_MS));
+            job.run().await.unwrap();
+            let mkey = manifest_key("s4logs", ACCT, GROUP, DAY0, DAY0 + HOUR_MS);
+            manifests.put(&mkey, bad.clone()).await.unwrap();
+            let before = snapshot(&sink);
+            let again = DrainJob::new(
+                Arc::new(hour_events(1)),
+                sink.clone(),
+                manifests.clone(),
+                opts(DAY0, DAY0 + HOUR_MS),
+            );
+            let err = again.run().await.unwrap_err();
+            assert!(
+                matches!(err.refusal(), Some(Refusal::UnreadableManifest(_))),
+                "{err}"
+            );
+            assert_eq!(before, snapshot(&sink));
+            assert_eq!(manifests.get(&mkey).await.unwrap().unwrap(), bad);
+        }
+    }
+
+    /// The refusal is decided for the whole run before any write: a good
+    /// window earlier in the range is not drained either, and dry-run
+    /// reports the same refusal.
+    #[tokio::test]
+    async fn unreadable_manifest_refusal_happens_before_any_window_is_drained() {
+        let mut cw = hour_events(1);
+        cw.events
+            .push(crate::testutil::event(DAY0 + 2 * HOUR_MS + 5, "hour 2"));
+        let (job, sink, manifests) = job(cw, opts(DAY0 + 2 * HOUR_MS, DAY0 + 3 * HOUR_MS));
+        job.run().await.unwrap();
+        let mkey = manifest_key(
+            "s4logs",
+            ACCT,
+            GROUP,
+            DAY0 + 2 * HOUR_MS,
+            DAY0 + 3 * HOUR_MS,
+        );
+        manifests
+            .put(&mkey, Bytes::from_static(b"["))
+            .await
+            .unwrap();
+        let before = snapshot(&sink);
+        let mkeys_before = manifests.keys();
+        for dry_run in [true, false] {
+            let mut o = opts(DAY0, DAY0 + 3 * HOUR_MS);
+            o.dry_run = dry_run;
+            o.concurrency = 1;
+            let mut cw = hour_events(1);
+            cw.events
+                .push(crate::testutil::event(DAY0 + 2 * HOUR_MS + 5, "hour 2"));
+            let again = DrainJob::new(Arc::new(cw), sink.clone(), manifests.clone(), o);
+            let err = again.run().await.unwrap_err();
+            let Some(Refusal::UnreadableManifest(r)) = err.refusal() else {
+                panic!("{err}");
+            };
+            assert_eq!(r.windows.len(), 1);
+            assert_eq!(r.windows[0].window.start_ms, DAY0 + 2 * HOUR_MS);
+            assert_eq!(before, snapshot(&sink), "dry_run={dry_run}");
+            assert_eq!(mkeys_before, manifests.keys(), "dry_run={dry_run}");
+        }
+    }
+
+    /// A sink that cannot list can never prove "no data objects": the
+    /// window is refused, not re-drained (fail-closed).
+    #[tokio::test]
+    async fn unreadable_manifest_with_unlistable_sink_is_refused() {
+        struct NoList(MemorySink);
+        #[async_trait::async_trait]
+        impl ChunkSink for NoList {
+            fn key_prefix(&self) -> &str {
+                self.0.key_prefix()
+            }
+            async fn put_chunk(
+                &self,
+                loc: &ChunkLocation,
+                chunk: &s4logs_core::chunk::EncodedChunk,
+            ) -> Result<s4logs_core::sink::PutReceipt, SinkError> {
+                self.0.put_chunk(loc, chunk).await
+            }
+        }
+        let sink = Arc::new(NoList(MemorySink::new("s4logs")));
+        let manifests = Arc::new(MemoryManifestStore::new());
+        let mkey = manifest_key("s4logs", ACCT, GROUP, DAY0, DAY0 + HOUR_MS);
+        manifests
+            .put(&mkey, Bytes::from_static(b"not json"))
+            .await
+            .unwrap();
+        let job = DrainJob::new(
+            Arc::new(hour_events(2)),
+            sink.clone(),
+            manifests.clone(),
+            opts(DAY0, DAY0 + HOUR_MS),
+        );
+        let err = job.run().await.unwrap_err();
+        assert!(
+            err.refusal().is_none(),
+            "a listing failure is an error: {err}"
+        );
+        assert!(sink.0.keys().is_empty(), "nothing written");
+        assert_eq!(
+            &manifests.get(&mkey).await.unwrap().unwrap()[..],
+            b"not json"
         );
     }
 

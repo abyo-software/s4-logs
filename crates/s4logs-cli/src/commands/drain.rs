@@ -10,8 +10,9 @@ use s4logs_core::store::ObjectStore;
 use s4logs_drain::{
     AwsCwSource, DrainOptions, DrainReport, GroupSelector, LogGroupInfo, MultiDrainReport,
     OVERLAP_CONFLICTS_SHOWN, ObjectStoreChunkReader, ObjectStoreManifestStore, OverlapRefusal,
-    Progress, ProgressEvent, ReconcileJob, ReconcileReport, RetentionPlan, RetentionRequest,
-    discover_log_groups, drain_groups, enforce_retention, format_window_len,
+    Progress, ProgressEvent, ReconcileJob, ReconcileReport, Refusal, RetentionPlan,
+    RetentionRequest, UnreadableManifestRefusal, discover_log_groups, drain_groups,
+    enforce_retention, format_window_len,
 };
 
 use crate::aws;
@@ -116,7 +117,7 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
                     outcomes.push((name.clone(), Outcome::Ok));
                 }
                 Err(err) => {
-                    if let Some(refusal) = err.overlap_refusal() {
+                    if let Some(refusal) = err.refusal() {
                         for line in refusal_lines("Reconcile", refusal, &global.prefix) {
                             println!("{line}");
                         }
@@ -148,7 +149,7 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
                     }
                 }
                 Err(err) => {
-                    if let Some(refusal) = err.overlap_refusal() {
+                    if let Some(refusal) = err.refusal() {
                         for line in refusal_lines("Drain", refusal, &global.prefix) {
                             println!("{line}");
                         }
@@ -167,7 +168,7 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
             .map(|g| {
                 let outcome = match &g.result {
                     Ok(_) => Outcome::Ok,
-                    Err(e) if e.overlap_refusal().is_some() => Outcome::Refused,
+                    Err(e) if e.refusal().is_some() => Outcome::Refused,
                     Err(_) => Outcome::Failed,
                 };
                 (g.log_group.clone(), outcome)
@@ -225,7 +226,8 @@ pub async fn run(global: &GlobalArgs, args: &DrainArgs) -> Result<()> {
 enum Outcome {
     Ok,
     Failed,
-    /// Refused before writing: overlapping `--window` grid.
+    /// Refused before writing ([`Refusal`]: overlapping `--window` grid, or
+    /// an unreadable manifest over existing data objects).
     Refused,
 }
 
@@ -246,7 +248,7 @@ fn exit_status(outcomes: &[(String, Outcome)]) -> Result<()> {
             String::new()
         } else {
             format!(
-                "; {} refused (overlapping --window grid): {}",
+                "; {} refused (nothing written for them; see the REFUSED lines): {}",
                 refused.len(),
                 refused.join(", ")
             )
@@ -260,8 +262,8 @@ fn exit_status(outcomes: &[(String, Outcome)]) -> Result<()> {
     }
     if !refused.is_empty() {
         return Err(RefusedError(format!(
-            "{} of {} log group(s) refused (overlapping --window grid; nothing written for \
-             the refused group(s), other groups completed): {}",
+            "{} of {} log group(s) refused (nothing written for the refused group(s), see \
+             the REFUSED lines; other groups completed): {}",
             refused.len(),
             outcomes.len(),
             refused.join(", ")
@@ -271,9 +273,76 @@ fn exit_status(outcomes: &[(String, Outcome)]) -> Result<()> {
     Ok(())
 }
 
-/// Human rendering of an overlap refusal: reason, conflicting manifest
-/// windows, next steps (pure; unit-tested).
-fn refusal_lines(what: &str, r: &OverlapRefusal, prefix: &str) -> Vec<String> {
+/// Human rendering of a refusal (pure; unit-tested).
+fn refusal_lines(what: &str, r: &Refusal, prefix: &str) -> Vec<String> {
+    match r {
+        Refusal::UnreadableManifest(u) => unreadable_lines(what, u, prefix),
+        Refusal::OverlappingWindow(o) => overlap_lines(what, o, prefix),
+        // `Refusal` is non-exhaustive: any future kind still prints its
+        // reason and keeps exit code 3.
+        other => vec![format!(
+            "{what} REFUSED for {:?}: {other}",
+            other.log_group()
+        )],
+    }
+}
+
+/// Unreadable manifest over existing data objects: windows, problem, data
+/// objects at risk, next steps.
+fn unreadable_lines(what: &str, r: &UnreadableManifestRefusal, prefix: &str) -> Vec<String> {
+    let mut lines = vec![
+        format!("{what} REFUSED for {:?}: nothing was written.", r.log_group),
+        format!(
+            "  reason   : {} window(s) have a manifest that exists but cannot be read, and \
+             data objects of those windows already exist. Draining them again would \
+             rewrite those objects with what CloudWatch still holds, which after retention \
+             can be less than the archive.",
+            r.windows.len()
+        ),
+        "  windows:".to_owned(),
+    ];
+    for u in r.windows.iter().take(OVERLAP_CONFLICTS_SHOWN) {
+        lines.push(format!(
+            "    {} .. {} ({}): {} data object(s), e.g. {}",
+            fmt_ts(u.window.start_ms),
+            fmt_ts(u.window.end_ms),
+            format_window_len(u.window.end_ms - u.window.start_ms),
+            u.data_objects,
+            u.first_data_key
+        ));
+        lines.push(format!("      manifest {}: {}", u.manifest_key, u.problem));
+    }
+    if r.windows.len() > OVERLAP_CONFLICTS_SHOWN {
+        lines.push(format!(
+            "    ... and {} more",
+            r.windows.len() - OVERLAP_CONFLICTS_SHOWN
+        ));
+    }
+    lines.push("  next steps (there is no flag that overwrites):".to_owned());
+    lines.push(format!(
+        "    - check the archive: s4logs audit-archive --log-group {:?}",
+        r.log_group
+    ));
+    lines.push(
+        "    - versioned bucket: restore the manifest from its previous object version, \
+         then re-run"
+            .to_owned(),
+    );
+    lines.push(
+        "    - otherwise: only after verifying that CloudWatch still holds the whole \
+         window, move the unreadable manifest and the window's data objects (and their \
+         index sidecars) aside yourself, then re-run"
+            .to_owned(),
+    );
+    lines.push(format!(
+        "    - to archive the range again from scratch, drain under a new --prefix (the \
+         existing archive stays readable with --prefix {prefix})"
+    ));
+    lines
+}
+
+/// Overlap refusal: reason, conflicting manifest windows, next steps.
+fn overlap_lines(what: &str, r: &OverlapRefusal, prefix: &str) -> Vec<String> {
     let w = r.window;
     let mut lines = vec![
         format!("{what} REFUSED for {:?}: nothing was written.", r.log_group),
@@ -340,9 +409,8 @@ fn aggregate_lines(multi: &MultiDrainReport) -> Vec<String> {
         return Vec::new();
     }
     let mut lines = report_lines(&multi.aggregate());
-    let (refused, failed): (Vec<_>, Vec<_>) = multi
-        .failures()
-        .partition(|(_, e)| e.overlap_refusal().is_some());
+    let (refused, failed): (Vec<_>, Vec<_>) =
+        multi.failures().partition(|(_, e)| e.refusal().is_some());
     let names = |v: &[(&str, &s4logs_drain::DrainError)]| {
         v.iter().map(|(g, _)| *g).collect::<Vec<_>>().join(", ")
     };
@@ -355,7 +423,7 @@ fn aggregate_lines(multi: &MultiDrainReport) -> Vec<String> {
     }
     if !refused.is_empty() {
         lines.push(format!(
-            "  REFUSED groups ({}, overlapping --window grid, nothing written): {}",
+            "  REFUSED groups ({}, nothing written; see the REFUSED lines): {}",
             refused.len(),
             names(&refused)
         ));
@@ -663,12 +731,14 @@ mod tests {
         let mut multi = multi;
         multi.groups.push(GroupDrainResult {
             log_group: "/refused".into(),
-            result: Err(DrainError::OverlappingWindow(Box::new(refusal()))),
+            result: Err(DrainError::Refused(Box::new(Refusal::OverlappingWindow(
+                refusal(),
+            )))),
         });
         let text = aggregate_lines(&multi).join("\n");
         assert!(text.contains("FAILED groups (1): /bad"), "{text}");
         assert!(
-            text.contains("REFUSED groups (1, overlapping --window grid"),
+            text.contains("REFUSED groups (1, nothing written"),
             "{text}"
         );
     }
@@ -690,7 +760,8 @@ mod tests {
 
     #[test]
     fn refusal_lines_give_reason_conflicts_and_next_steps() {
-        let text = refusal_lines("Drain", &refusal(), "s4logs").join("\n");
+        let text =
+            refusal_lines("Drain", &Refusal::OverlappingWindow(refusal()), "s4logs").join("\n");
         assert!(
             text.contains("Drain REFUSED for \"/app/orders\": nothing was written"),
             "{text}"
@@ -728,10 +799,67 @@ mod tests {
                 end_ms: DAY0 + i * 2 * HOUR + 2 * HOUR,
             })
             .collect();
-        let text = refusal_lines("Reconcile", &r, "p").join("\n");
+        let text = refusal_lines("Reconcile", &Refusal::OverlappingWindow(r), "p").join("\n");
         assert!(text.starts_with("Reconcile REFUSED"), "{text}");
         assert!(text.contains("... and 3 more"), "{text}");
         assert!(text.contains("manifests are 2h long"), "{text}");
+    }
+
+    #[test]
+    fn unreadable_manifest_refusal_lines_give_reason_objects_and_next_steps() {
+        let r = Refusal::UnreadableManifest(UnreadableManifestRefusal {
+            log_group: "/app/orders".into(),
+            windows: vec![s4logs_drain::UnreadableWindow {
+                window: Window {
+                    start_ms: DAY0,
+                    end_ms: DAY0 + HOUR,
+                },
+                manifest_key: "s4logs/manifest/k.json".into(),
+                problem: "manifest decode failed".into(),
+                data_objects: 2,
+                first_data_key: "s4logs/data/x-000000.jsonl.zst".into(),
+            }],
+        });
+        let text = refusal_lines("Drain", &r, "s4logs").join("\n");
+        assert!(
+            text.contains("Drain REFUSED for \"/app/orders\": nothing was written"),
+            "{text}"
+        );
+        assert!(text.contains("cannot be read"), "{text}");
+        assert!(
+            text.contains("(1h): 2 data object(s), e.g. s4logs/data/x-000000.jsonl.zst"),
+            "{text}"
+        );
+        assert!(
+            text.contains("manifest s4logs/manifest/k.json: manifest decode failed"),
+            "{text}"
+        );
+        assert!(text.contains("no flag that overwrites"), "{text}");
+        assert!(
+            text.contains("s4logs audit-archive --log-group \"/app/orders\""),
+            "{text}"
+        );
+        assert!(text.contains("new --prefix"), "{text}");
+        // The aggregate footer treats it like any refusal.
+        use s4logs_drain::{DrainError, GroupDrainResult};
+        let multi = MultiDrainReport {
+            groups: vec![
+                GroupDrainResult {
+                    log_group: "/a".into(),
+                    result: Ok(DrainReport::default()),
+                },
+                GroupDrainResult {
+                    log_group: "/app/orders".into(),
+                    result: Err(DrainError::Refused(Box::new(r))),
+                },
+            ],
+        };
+        let text = aggregate_lines(&multi).join("\n");
+        assert!(
+            text.contains("REFUSED groups (1, nothing written"),
+            "{text}"
+        );
+        assert!(!text.contains("FAILED"), "{text}");
     }
 
     #[test]
@@ -759,7 +887,7 @@ mod tests {
         let msg = format!("{mixed}");
         assert!(msg.contains("1 of 2 log group(s) failed: /c"), "{msg}");
         assert!(
-            msg.contains("1 refused (overlapping --window grid): /b"),
+            msg.contains("1 refused (nothing written for them; see the REFUSED lines): /b"),
             "{msg}"
         );
     }

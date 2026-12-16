@@ -76,8 +76,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     keeps running: the refused group is backed off (2, 4, 8 … intervals,
     at most 1 h unless `--interval` is longer), every tick still logs it,
     `/ready` stays 503 and `s4logs_follow_groups_refused` counts it.
-    Library: `DrainError::OverlappingWindow(OverlapRefusal)`,
-    `ReconcileError::overlap_refusal`.
+    Library: `DrainError::Refused(Refusal)` with
+    `Refusal::OverlappingWindow(OverlapRefusal)`, `DrainError::refusal` /
+    `overlap_refusal`, `ReconcileError::refusal` / `overlap_refusal`.
+  - a window whose manifest exists at its exact key but cannot be read
+    (decode error, empty object, unsupported version, or the manifest of
+    another account / group / window) used to be treated as not drained and
+    re-drained, rewriting its data objects with what CloudWatch still held;
+    after retention had expired part of the source that replaced a good
+    archive with less data. Now, when data objects named for that window
+    already exist, drain, reconcile and `--follow` refuse it before any
+    write, the same way as an overlap: exit **3**,
+    `s4logs_drain_refused_total{reason="unreadable_manifest"}`, back-off in
+    `--follow`, no retention for the group
+    (`Refusal::UnreadableManifest`). The message names the windows, the
+    manifest problem and the data objects, and the recovery steps (restore
+    the manifest from a previous version; or archive again under a new
+    `--prefix`). There is no flag that overwrites. A window with an
+    unreadable manifest and no data object is drained as before (nothing can
+    be overwritten). A failed manifest read or data listing is an error
+    (exit 1); "no data objects" is never assumed. `ChunkSink` gained
+    `list_keys` (the default implementation fails, so with a sink that cannot
+    list, such a window is an error and nothing is written).
   - a drain whose windows overlap manifests of another window size is
     refused on any grid, including the original one, and the retention gate
     refuses while the group has any such manifests, whatever the cutoff

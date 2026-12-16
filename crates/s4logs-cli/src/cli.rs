@@ -23,17 +23,18 @@ impl std::fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-/// Exit code of a drain / reconcile that was refused because a window
-/// overlaps already-drained windows of another `--window` grid (nothing was
-/// written). Documented in README "Exit codes".
+/// Exit code of a drain / reconcile that was refused before writing because
+/// going on could overwrite archived data: a window overlaps already-drained
+/// windows of another `--window` grid, or a window's manifest cannot be read
+/// while its data objects exist. Documented in README "Exit codes".
 pub const EXIT_REFUSED_OVERLAP: i32 = 3;
 
 /// Exit code of `audit-archive` when it found overlapping manifests or
 /// overwritten data objects. Documented in README "Exit codes".
 pub const EXIT_AUDIT_FINDINGS: i32 = 4;
 
-/// Every failed group was refused for an overlapping `--window` grid (the
-/// per-group reasons were already printed). `main` maps this to
+/// Every failed group was refused (overlapping `--window` grid or unreadable
+/// manifest; the per-group reasons were already printed). `main` maps this to
 /// [`EXIT_REFUSED_OVERLAP`].
 #[derive(Debug)]
 pub struct RefusedError(pub String);

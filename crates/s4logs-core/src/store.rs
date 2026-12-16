@@ -183,6 +183,10 @@ impl ChunkSink for ObjectStore {
         self.prefix()
     }
 
+    async fn list_keys(&self, key_prefix: &str) -> Result<Vec<String>, SinkError> {
+        Ok(ObjectStore::list_keys(self, key_prefix).await?)
+    }
+
     async fn put_chunk(
         &self,
         loc: &ChunkLocation,

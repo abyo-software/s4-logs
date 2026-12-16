@@ -58,6 +58,18 @@ pub trait ChunkSink: Send + Sync {
         loc: &ChunkLocation,
         chunk: &EncodedChunk,
     ) -> Result<PutReceipt, SinkError>;
+
+    /// Every stored key starting with `key_prefix` (full keys, paginated to
+    /// exhaustion). The drain uses it to tell whether a window whose
+    /// manifest cannot be decoded already has data objects (then it refuses
+    /// instead of overwriting them). The default fails: a sink that cannot
+    /// list can never prove "no data objects", so such a window is refused
+    /// rather than re-drained (fail-closed).
+    async fn list_keys(&self, key_prefix: &str) -> Result<Vec<String>, SinkError> {
+        Err(SinkError::Storage(format!(
+            "this chunk sink cannot list keys (prefix {key_prefix:?})"
+        )))
+    }
 }
 
 /// Encode both sidecars with the post-PUT stamp applied. Shared by
@@ -141,6 +153,17 @@ impl ChunkSink for MemorySink {
             body_len: chunk.body.len() as u64,
             storage_class: None,
         })
+    }
+
+    async fn list_keys(&self, key_prefix: &str) -> Result<Vec<String>, SinkError> {
+        Ok(self
+            .objects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(key_prefix.to_owned()..)
+            .take_while(|(k, _)| k.starts_with(key_prefix))
+            .map(|(k, _)| k.clone())
+            .collect())
     }
 }
 

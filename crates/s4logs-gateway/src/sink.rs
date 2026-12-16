@@ -96,6 +96,10 @@ impl ChunkSink for ProbedStore {
     ) -> Result<PutReceipt, SinkError> {
         self.store.put_chunk(loc, chunk).await
     }
+
+    async fn list_keys(&self, key_prefix: &str) -> Result<Vec<String>, SinkError> {
+        Ok(self.store.list_keys(key_prefix).await?)
+    }
 }
 
 #[async_trait]

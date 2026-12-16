@@ -56,8 +56,8 @@ pub use follow::{FollowJob, FollowOptions, FollowStatus, FollowSummary};
 pub use job::{
     CW_ASSUMED_GZIP_RATIO, CW_STORAGE_USD_PER_GIB_MONTH, DRAIN_REFUSED_METRIC, DrainError,
     DrainJob, DrainOptions, DrainReport, GroupDrainResult, MultiDrainReport,
-    OVERLAP_CONFLICTS_SHOWN, OverlapRefusal, S3_STORAGE_USD_PER_GIB_MONTH, drain_groups,
-    format_window_len,
+    OVERLAP_CONFLICTS_SHOWN, OverlapRefusal, Refusal, S3_STORAGE_USD_PER_GIB_MONTH,
+    UnreadableManifestRefusal, UnreadableWindow, drain_groups, format_window_len,
 };
 pub use manifest::{
     DRAIN_VERSION, MANIFEST_VERSION, Manifest, ManifestError, ManifestObject, ManifestStore,
