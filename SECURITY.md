@@ -115,8 +115,12 @@ Untrusted-input parsers carry property/fuzz coverage:
   the zstd/sidecar read path (`crates/s4logs-core/tests/fuzz_bolero.rs`)
   and the gateway's AWS-JSON request decoder
   (`crates/s4logs-gateway/tests/fuzz_bolero.rs`). They run as ordinary
-  tests in CI (`cargo test --test fuzz_bolero`) and coverage-guided under
-  `cargo-bolero` with the dedicated `[profile.fuzz]`.
+  tests in CI (`cargo test --test fuzz_bolero`). Coverage-guided, the 10
+  `s4logs-core` and `s4logs-gateway` targets ran on a maintainer fuzz farm
+  in June 2026 (about 77 hours per target), and the nightly CI workflow
+  fuzzes all 14 targets (including `s4-emf`) for 30 min each since
+  2026-12-17; nightly runs before that date did not fuzz (a cargo-bolero
+  CLI error that was not reported as a failure; fixed in #4).
 - **Decompression-bomb cap.** The read path caps zstd output at the
   sidecar's `original_size + 1024` bytes, so a tampered sidecar or frame
   cannot drive unbounded allocation (the same discipline as s4's

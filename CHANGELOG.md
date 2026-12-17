@@ -308,6 +308,10 @@ unchanged.
   the gateway keyring TOML parser; the nightly fuzz workflow matrix now
   also covers the four s4logs-gateway targets that previously ran only on
   the external fuzz farm (6 → 14 CI targets).
+  *Note (2026-12-17):* until 2026-12-17 the nightly bolero step exited on
+  a cargo-bolero CLI error without fuzzing, and the error was not
+  reported as a failure. Fixed in #4; the nightly runs since then fuzz
+  all 14 targets for 30 min each.
 
 ### Fixed
 
